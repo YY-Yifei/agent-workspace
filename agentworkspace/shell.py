@@ -10,10 +10,20 @@
 窗口开着、里面是白的、没有任何异常。如果就这样当真，用户看到的是一个白窗口，
 而我们会以为一切正常。所以这里等 ``loaded`` 事件：**页面没加载过，就不算成功。**
 
-三种结局，调用方必须区别对待：
-    "ok"           窗口起来了，页面加载完了 —— 正常退出
-    "blank"        窗口开了但页面没渲染（WebView2 缺失/无交互桌面）—— 关掉它，回退
+四种结局，调用方必须区别对待：
+    "ok"           窗口起来了（或桥过去了），页面加载完了 —— 正常退出
+    "blank"        窗口开了但页面没渲染 —— 关掉它，回退
     "unavailable"  pywebview 根本装不上 —— 回退
+    "nowhere"      这个进程没有可交互桌面，也**桥不过去** —— 只报事实，不假装回退
+
+**"nowhere" 为什么必须单独成一个态**（第 53 轮）：在没有桌面的会话里，
+``webbrowser.open`` 打开的浏览器**也落在那个看不见的会话里**。程序以为自己
+尽力了，人一个像素都没看到。把「回退」这个词用在一件人看不见的事情上，
+就是第三种谎 —— 所以这里只说明「窗口开不到你眼前」，让人自己去开。
+
+**"ok" 可能来自另一张桌子**：本进程不在交互会话里时，窗口会被桥到
+**登录用户那个会话**的桌面上（``agentworkspace/winhost.py``）。外壳的判断
+不变 —— 仍然是「页面 loaded 了没有」，只是这次 pressed 在别人的桌上。
 
 这条边界很干净：外壳不认识内核、不认识道，它只知道一个 URL。
 将来换 Electron / Tauri / 系统托盘，也只动这一个文件。
@@ -208,13 +218,77 @@ def open_copy_doors(window, debug: bool = False, timeout: float = UI_WAIT) -> tu
     return ok, why
 
 
+def _note(notes, text: str) -> None:
+    """给调用方留一句人话（也进日志）。外壳做的事，不该只有它自己知道。
+
+    ``notes`` 收两种：``list``（攒着事后看）或 ``callable``（**当场**说）。
+    为什么要后者：桥生效之后 ``run()`` 会阻塞到人关窗 —— 事后才说「窗口开好了」，
+    那句话出现的时候已经没有用了（第 53 轮相位二就是被这条卡住的）。
+    """
+    _LOG.info("%s", text)
+    if notes is None:
+        return
+    if callable(notes):
+        try:
+            notes(text)
+        except Exception:                  # 说话的人自己出错，不该带走窗口
+            pass
+        return
+    notes.append(text)
+
+
+def _bridged(url: str, *, title: str, width: int, height: int,
+             storage: Path | None, debug: bool, timeout: float, notes) -> str | None:
+    """本进程没有可交互桌面时，把窗口桥到**人的桌面**上。
+
+    返回 ``None`` = 「这张桌子人看得见，走原来的路」；否则返回结论。
+
+    为什么先问再做：在本进程里试 pywebview 一定失败（WebView2 在非交互窗口站上
+    建不出合成器），而失败要等满 ``LOAD_TIMEOUT`` 秒才判出来 —— 这 12 秒不是
+    等待，是白等。更糟的是失败后的回退也是假的（见模块文档的 "nowhere"）。
+    """
+    try:
+        from . import winhost
+    except Exception as exc:               # 桥文件坏了不该连累窗口
+        _LOG.warning("会话桥不可用（按原地开窗处理）：%s", exc)
+        return None
+    try:
+        if winhost.interactive():
+            return None
+    except Exception as exc:               # 查不出可见性就别乱桥
+        _LOG.warning("查不出窗口站可见性（按可交互处理）：%s", exc)
+        return None
+
+    workdir = (Path(storage) / "window") if storage is not None else None
+    b = winhost.open_window(url, title=title, width=width, height=height,
+                            storage=storage, debug=debug, timeout=timeout,
+                            workdir=workdir)
+    _note(notes, b.report())
+    if not b.ok:
+        _note(notes, f"桥没过去：{b.why}")
+        tail = b.tail(6)
+        if tail:
+            _note(notes, "子进程日志：\n" + tail)
+        return b.status
+    try:
+        b.wait()
+    finally:
+        b.close()
+    return "ok"
+
+
 def run(url: str, *, title: str = TITLE, width: int = 1180, height: int = 800,
         debug: bool = False, storage: Path | None = None, icon: Path | None = None,
-        timeout: float = LOAD_TIMEOUT) -> str:
-    """把 ``url`` 装进一个桌面窗口，阻塞到窗口关闭。返回 ``ok`` / ``blank`` / ``unavailable``。
+        timeout: float = LOAD_TIMEOUT, notes=None) -> str:
+    """把 ``url`` 装进一个桌面窗口，阻塞到窗口关闭。
 
+    返回 ``ok`` / ``blank`` / ``unavailable`` / ``nowhere``。
     失败**不抛**：外壳起不来不该让整个宿主起不来。
     """
+    bridged = _bridged(url, title=title, width=width, height=height,
+                       storage=storage, debug=debug, timeout=timeout, notes=notes)
+    if bridged is not None:                # 那张桌子人看不见：已经桥过去/已经说清
+        return bridged
     try:
         import webview
     except Exception:                      # 没装 / 装坏了

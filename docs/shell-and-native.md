@@ -25,6 +25,9 @@
 **边界只有一条：外壳不认识内核。** `agentworkspace/shell.py` 里不出现 `kernel` / `dispatch`，
 它只收一个 URL。所以将来换 Electron、Tauri、系统托盘，只动这一个文件。
 
+> 但「窗口开在**哪张桌子**上」是另一件事：服务拉起来的宿主在 session 0，
+> 窗口得桥到登录用户的会话里 —— 见 [`window-bridge.md`](window-bridge.md)。
+
 ### 三种结局，必须分清
 
 `webview.start()` 在 WebView2 初始化失败时**照样正常返回**：窗口开着、里面是白的、

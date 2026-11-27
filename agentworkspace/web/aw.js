@@ -86,11 +86,22 @@
   function theme() { return THEME; }
   function theme_pref() { return PREF; }
 
-  // -- 订阅 -----------------------------------------------------------------
-  function on_event(cb, kinds) {
-    if (typeof EventSource === 'undefined') return function () { };
-    var es = new EventSource('/api/events');
-    es.onmessage = function (m) {
+  // -- 订阅：整页**一条** EventSource ---------------------------------------
+  /* 为什么是「一条总线」，而不是「每次订阅开一条」：
+
+     ① 一条就够 —— 同一个页面订阅三种事件，也还是同一个流；
+     ② 更要紧的是**外观**。深浅这件事不该要求作者写代码：第 53 轮的真窗口验收里
+        发现，插件页开着的时候宿主换肤，页面上还是旧那一档 —— 因为原来的
+        `on_event` 只在插件主动订阅时才建流；作者没订阅，`THEME` 就没人更新，
+        而这份文件自己的注释写着「之后跟着事件流改」。
+        注释比代码诚实，所以补的是代码：加载即订阅（见文件末尾 subscribeTheme）。 */
+  var subs = [];          // [{cb, kinds}]
+  var src = null;         // 这一页的 EventSource；没有 EventSource 时是 null
+
+  function bus() {
+    if (src || typeof EventSource === 'undefined') return src;
+    src = new EventSource('/api/events');
+    src.onmessage = function (m) {
       var ev;
       try { ev = JSON.parse(m.data); } catch (e) { return; }
       // 外观先记下来：那是**宿主的值**，与「谁订阅了」无关。
@@ -99,13 +110,32 @@
         PREF = ev.data.pref || PREF;
         paint();
       }
-      if (kinds && kinds.indexOf(ev.type) < 0) return;
-      try { cb(ev); } catch (e) { /* 回调炸了别把订阅带走 */ }
+      for (var i = 0; i < subs.length; i++) {
+        var s = subs[i];
+        if (s.kinds && s.kinds.indexOf(ev.type) < 0) continue;
+        try { s.cb(ev); } catch (e) { /* 回调炸了别把订阅带走 */ }
+      }
     };
-    return function () { try { es.close(); } catch (e) { } };
+    return src;
+  }
+
+  function on_event(cb, kinds) {
+    var s = { cb: cb, kinds: kinds ? kinds.slice() : null };
+    subs.push(s);
+    bus();
+    return function () {
+      var i = subs.indexOf(s);
+      if (i >= 0) subs.splice(i, 1);
+      if (!subs.length && src) { try { src.close(); } catch (e) { } src = null; }
+    };
   }
 
   function on_theme(cb) { return on_event(cb, ['ui.theme']); }
+
+  /* 加载就订阅一次：插件页开着的时候，宿主换肤它也翻 —— 作者一行都不用写。
+     node 里跑（自检要数三面集合）没有 EventSource/document，bus() 安静返回 null。 */
+  function subscribeTheme() { on_event(function () { }, null); }
+  subscribeTheme();
 
   // -- 看一眼全局 -----------------------------------------------------------
   function state() { return fetch('/api/state').then(function (r) { return r.json(); }); }

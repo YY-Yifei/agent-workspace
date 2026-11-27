@@ -23,7 +23,7 @@
 万物    = 工作台（用户攒出来的程序）
 ```
 
-九个模块，各管一件事：
+这些模块，各管一件事：
 
 | 文件 | 它是谁 |
 |---|---|
@@ -31,6 +31,7 @@
 | `link.py` | **道**：aaas 接线（connect / declare / send / 转发被点名的那一个），每个程序一条会话 |
 | `server.py` | **二之一**：人的门（本地 HTTP + SSE） |
 | `shell.py` | 窗口壳：pywebview（`--browser` 是它的退化形态） |
+| `winhost.py` | **会话桥**：本进程看不见时，把窗口放到**登录用户那张桌子**上（session 0 → 会话 4）｜见 `docs/window-bridge.md` |
 | `native.py` | 原生程序宿主：不是第二条执行路径，是「人的门」的第三种壳 |
 | `main.py` | 入口：装配，没有第四样东西 |
 | `pluginvcs.py` | **旁路**：每个程序就地一个 git 仓（可用 `/api/p/<pid>/versions`，也可被 agent 的四动词调用） |
@@ -157,12 +158,30 @@ python -m agentworkspace.selftest     # 逻辑层（内存里跑完整链路）
 python tests/selftest_with_fixtures.py  # 同上，但先造 fixtures（真工作台里没有示例程序时用这个）
 python -m agentworkspace.qa all       # 真窗口
 python -m agentworkspace.uiprobe      # 真浏览器（拖动 / 折叠 / 设置 / 图标）
+python tests/e2e_winhost.py           # 真 WebView2 窗口（会话桥 + 主题 + 截图）
 node tests/turn.test.js               # 对话状态机（忙时禁发 / 停得下）
 node tests/md.test.js                 # 消息渲染 Markdown
 ```
 
 三层缺一不可：`selftest` 只能断言「文件里有这行字」，CSS 优先级、事件绑定、
 重绘时机任何一处错了都拦不住 —— 那要靠后两层。
+
+## 窗口开在哪张桌子上
+
+宿主经常不是人双击起来的，而是**一个服务**拉起来的 —— 那它跑在 **session 0**，
+一个没有显示器的会话。窗口在那里建得出来、`EnumWindows` 也数得到，
+但**永远不可能出现在屏幕上**（WebView2 更直接：`E_ABORT 0x80004004`）。
+
+所以外壳会先问一句「这张桌子人看得见吗」：看不见就把窗口**桥到登录用户的会话**里
+（`WTSQueryUserToken` + `CreateProcessAsUser` 到 `winsta0\default`）。
+桥也过不去时，结局是 `nowhere` —— **只报事实，不假装回退浏览器**
+（那个浏览器同样开在看不见的会话里）。
+
+```bash
+python -m agentworkspace.winhost --probe   # 一眼看清：我在哪张桌子上、能桥到哪
+```
+
+细节（判据 / 心跳 / 目录授权 / 没做的）见 [`docs/window-bridge.md`](docs/window-bridge.md)。
 
 ## 文档
 
@@ -175,6 +194,7 @@ node tests/md.test.js                 # 消息渲染 Markdown
 - [`docs/plugin-package.md`](docs/plugin-package.md) —— 插件包 `.awp`：导出 / 导入与拒绝清单
 - [`docs/settings-and-icon.md`](docs/settings-and-icon.md) —— 设置与窗口图标
 - [`docs/shell-and-native.md`](docs/shell-and-native.md) —— 窗口壳与原生程序
+- [`docs/window-bridge.md`](docs/window-bridge.md) —— 窗口开在哪张桌子上（会话桥）
 
 ## License
 

@@ -273,14 +273,24 @@ def gui(ws: Path, port: int, open_browser: bool, browser: bool = False,
             #   ok / blank / unavailable 都是「试过壳」的结果，
             #   browser 是「人明确不要壳」—— 此时说「pywebview 不可用」就是第二种谎，
             #   因为根本没人去试。所以它单独成一个态，不借道 unavailable。
+            def _say(line: str) -> None:        # 外壳做了什么，**当场**由它自己说
+                print(f"[壳] {line}", flush=True)
+
             status = "browser" if browser else shell.run(
-                url, width=size[0], height=size[1], storage=ws / ".shell", icon=ICON)
+                url, width=size[0], height=size[1], storage=ws / ".shell", icon=ICON,
+                notes=_say)
             if status == "browser":
                 print("[壳] --browser：用浏览器打开（没有尝试桌面窗口）", flush=True)
                 webbrowser.open(url)
                 _wait_forever()
             elif status == "ok":
                 print("[壳] 桌面窗口已关闭", flush=True)
+            elif status == "nowhere":
+                print("[壳] 这个进程没有可交互桌面，也没有能把窗口放过去的会话", flush=True)
+                print("     → 门还在跑，窗口却开不到你眼前；回退浏览器同样是假的"
+                      "（它也会落在那张看不见的桌子上）", flush=True)
+                print(f"     → 自己打开：{url}", flush=True)
+                _wait_forever()
             elif status == "blank":
                 print("[壳] 窗口开了但页面没渲染出来（WebView2 初始化失败 / 无交互桌面）", flush=True)
                 print("     → 回退浏览器；要修桌面窗口，检查 WebView2 Runtime 与图形会话", flush=True)

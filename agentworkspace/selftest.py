@@ -3958,6 +3958,196 @@ def _run() -> int:
           _p is not None and _p.returncode == 0 and "done" in (_p.stdout or ""),
           (_p.stderr or "")[-300:] if _p is not None else _pwhy)
 
+    # ---------------------------------------------------------------- 会话桥
+    print("[53] 会话桥：把窗口放到**人的桌面**上")
+    from . import winhost
+
+    rows = [
+        {"id": 0, "state_name": "Disconnected", "user": "", "token_ok": False,
+         "console": False},
+        {"id": 1, "state_name": "Down", "user": "", "token_ok": False,
+         "console": False},
+        {"id": 4, "state_name": "Active", "user": "95875", "token_ok": True,
+         "console": True},
+    ]
+    got, why = winhost.pick_session(rows, 4)
+    check("选会话：Active + 有用户 + 拿得到 token 的那个", bool(got) and got["id"] == 4, why)
+    check("选会话：理由说得出是控制台", "控制台" in why, why)
+    none_row, none_why = winhost.pick_session([rows[0], rows[1]], 4)
+    check("选会话：一个可用的都没有 → None + 原因",
+          none_row is None and bool(none_why), none_why)
+    no_tok, no_tok_why = winhost.pick_session([{**rows[2], "token_ok": False}], 4)
+    check("选会话：**Disconnected 的 token 不算数**（拿不到就是拿不到）",
+          no_tok is None, no_tok_why)
+    rdp, rdp_why = winhost.pick_session([{**rows[2], "console": False, "id": 7}], 4)
+    check("选会话：非控制台的 Active 也能用（RDP / 远程桌面）",
+          bool(rdp) and rdp["id"] == 7, rdp_why)
+    order, _ = winhost.pick_session([{**rows[2], "console": False, "id": 7}, rows[2]], 4)
+    check("选会话：有控制台时优先控制台", bool(order) and order["id"] == 4, str(order))
+
+    f = winhost.facts()
+    check("facts 给得出会话号 / 窗口站 / 桌面名",
+          isinstance(f["session"], int) and isinstance(f["station"], str)
+          and isinstance(f["desktop"], str), str(f))
+    expect = bool(f["wsf_visible"] and f["station"].lower() == "winsta0"
+                  and f["session"] != 0)
+    check("interactive() 与 facts() 自洽（三条一起才成立）",
+          winhost.interactive() is expect, f"{f} → {winhost.interactive()}")
+
+    p = winhost.probe()
+    check("probe 的判据只有三种", p["verdict"] in ("interactive", "bridge", "none"),
+          p["verdict"])
+    check("probe：说 bridge 就一定点得出会话",
+          p["verdict"] != "bridge" or bool(p["target"]), str(p["target"]))
+    check("probe：说 none 就一定没有会话",
+          p["verdict"] != "none" or not p["target"])
+    check("probe 说得出「为什么 / 该怎么办」", bool(p["advice"].strip()))
+    check("probe 里 WebView2 那条也如实给（没装就是空）",
+          isinstance(p["webview2"].get("version"), str))
+
+    argv = winhost.child_argv("C:\\py\\python.exe", url="http://127.0.0.1:1/#p/x",
+                              handshake=Path("a b/h.json"), log=Path("a b/w.log"),
+                              stop=Path("a b/w.stop"), beat=Path("a b/w.beat"),
+                              cdp=9222, parent_pid=42)
+    check("子进程用 -m agentworkspace.winhost --child 起",
+          argv[1:4] == ["-m", "agentworkspace.winhost", "--child"], str(argv[:4]))
+    check("子进程参数齐全（url/握手/日志/停止/心跳/cdp/父 pid）",
+          all(x in argv for x in ("--url", "--handshake", "--log", "--stop",
+                                  "--beat", "--cdp", "--parent-pid")), str(argv))
+    quoted = winhost._cmdline(["C:\\a b\\python.exe", "-m"])
+    check("带空格的路径被引起来（Windows 命令行规则）",
+          quoted == '"C:\\a b\\python.exe" -m', quoted)
+
+    for raw, want_ok, tag in (
+            ('{"ok": true, "ua": "x"}', True, "正常"),
+            ("", False, "空文件"),
+            ('{"ok": tr', False, "半个 json（写到一半被杀）"),
+            ('{"ua": "x"}', False, "没有 ok 这一格"),
+            ('{"ok": "yes"}', False, "ok 不是布尔"),
+            ("[1,2]", False, "不是对象")):
+        r = winhost.parse_handshake(raw)
+        check(f"握手解析：{tag}",
+              r["ok"] is want_ok and (want_ok or bool(r.get("why"))), str(r))
+
+    g_ok, g_why = winhost.grant(Path("."), "")
+    check("授权：没有 SID 就直说，不去瞎调 icacls",
+          g_ok is False and "SID" in g_why, g_why)
+
+    # ---- shell.run 的分支：stub 掉 winhost，**真跑一遍**
+    import types
+    import agentworkspace as _pkg
+    from . import shell as sh
+
+    class _FakeBridge:
+        def __init__(self, ok=True, status="ok", why=""):
+            self.ok, self.status, self.why = ok, status, why
+            self.pid, self.session, self.facts = 1, 4, {"ua": "Edg/1"}
+            self.waited = self.closed = False
+
+        def report(self):
+            return "窗口：ok"
+
+        def tail(self, n=6):
+            return ""
+
+        def wait(self, timeout=None):
+            self.waited = True
+            return 0
+
+        def close(self, grace=5.0):
+            self.closed = True
+            return True
+
+    def _fake(interactive, bridge, opened=None):
+        m = types.ModuleType("agentworkspace.winhost")
+        m.interactive = lambda: interactive
+
+        def _open(*a, **k):
+            if opened is not None:
+                opened.append(a)
+            return bridge
+
+        m.open_window = _open
+        return m
+
+    real_wh = getattr(_pkg, "winhost", None)
+    real_wv = sys.modules.get("webview")
+    try:
+        b = _FakeBridge()
+        fake = _fake(False, b)
+        sys.modules["agentworkspace.winhost"] = fake
+        _pkg.winhost = fake
+        sys.modules.pop("webview", None)
+        said = []
+        st1 = sh.run("http://x/", notes=said.append)
+        check("shell.run：本会话看不见 → 走桥，结论 ok", st1 == "ok", st1)
+        check("shell.run：桥走完要 wait + close（不留进程）",
+              b.waited and b.closed, f"wait={b.waited} close={b.closed}")
+        check("shell.run：桥过去时**一个字节的 webview 都不 import**",
+              "webview" not in sys.modules, str(sorted(sys.modules)[-3:]))
+        check("shell.run：当场说了一句人话（不是等人关窗才说）",
+              any("窗口" in x for x in said), str(said))
+
+        b2 = _FakeBridge(ok=False, status="nowhere", why="没有可交互桌面")
+        fake2 = _fake(False, b2)
+        sys.modules["agentworkspace.winhost"] = fake2
+        _pkg.winhost = fake2
+        said2 = []
+        st2 = sh.run("http://x/", notes=said2.append)
+        check("shell.run：桥过不去 → nowhere（不假装回退浏览器）",
+              st2 == "nowhere", st2)
+        check("shell.run：nowhere 时把原因说出来",
+              any("没有可交互桌面" in x for x in said2), str(said2))
+
+        fake_wv = types.ModuleType("webview")
+
+        def _boom(*a, **k):
+            raise RuntimeError("WebView2 起不来")
+
+        fake_wv.create_window = _boom
+        opened = []
+        fake3 = _fake(True, _FakeBridge(), opened)
+        sys.modules["agentworkspace.winhost"] = fake3
+        _pkg.winhost = fake3
+        sys.modules["webview"] = fake_wv
+        st3 = sh.run("http://x/")
+        check("shell.run：人看得见 → 走原地开窗（失败就是 unavailable）",
+              st3 == "unavailable", st3)
+        check("shell.run：人看得见时**不该**去绕桥", not opened, str(opened))
+    finally:
+        sys.modules.pop("webview", None)
+        if real_wv is not None:
+            sys.modules["webview"] = real_wv
+        if real_wh is not None:
+            sys.modules["agentworkspace.winhost"] = real_wh
+            _pkg.winhost = real_wh
+
+    main_src = (Path(__file__).parent / "main.py").read_text(encoding="utf-8")
+    check("main.gui 有 nowhere 分支（这个态不许借道 blank）",
+          'status == "nowhere"' in main_src)
+    check("main.gui 把外壳的话**当场**打印（notes=_say）", "notes=_say" in main_src)
+
+    aw_src = (Path(__file__).parent / "web" / "aw.js").read_text(encoding="utf-8")
+    check("aw.js 加载即订阅（宿主换肤时插件页才跟得上）",
+          "subscribeTheme();" in aw_src)
+    check("aw.js 整页只开一条 EventSource",
+          aw_src.count("new EventSource(") == 1, str(aw_src.count("new EventSource(")))
+
+    # 真窗口门：默认跳过 —— 它要一台**有交互桌面**的机器
+    if os.environ.get("AW_WINDOW_E2E") == "1":
+        e2e = Path(__file__).parent.parent / "tests" / "e2e_winhost.py"
+        try:
+            cp = subprocess.run([sys.executable, str(e2e), "--quick"],
+                                capture_output=True, text=True, encoding="utf-8",
+                                errors="replace", timeout=900)
+            check("真窗口 e2e（AW_WINDOW_E2E=1）", cp.returncode == 0,
+                  (cp.stdout or "")[-500:])
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            check("真窗口 e2e（AW_WINDOW_E2E=1）", False, f"{type(exc).__name__}: {exc}")
+    else:
+        print("  --  真窗口 e2e 跳过（要真桌面；AW_WINDOW_E2E=1 打开，"
+              "或直接跑 python tests/e2e_winhost.py）")
+
     print(f"\n{'全绿' if bad == 0 else '有失败'}：{ok} 通过 / {bad} 失败")
     return 0 if bad == 0 else 1
 
