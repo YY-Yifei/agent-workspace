@@ -57,7 +57,10 @@ from pathlib import Path
 from typing import Any
 
 import aaas
+from aaas import FunctionDeclaration, FunctionResult, Part, Tool
 
+from . import bridge
+from . import conv as convs
 from .settings import DEFAULT_URL
 
 # 单次输入上限：超了截断，并在回执里说清（绝不静默）。
@@ -84,8 +87,15 @@ JOB_KEEP = 600.0
 CALLER_CLASS: type | None = None
 
 _SELF = "你是一个没有工具的推理端点：只回答问题，不调用任何东西。"
+# 有工具面时**不**沿用上面那句（那是假话，会让模型明明有手却以为没有）。
+# 这一句只陈述事实，不是人格：内核不替任何程序拟人设。
+_WITH_TOOLS = "你可以调用声明给你的那些工具；不需要时就别调。"
 
-_TERMINAL = ("ok", "error", "rejected", "cancelled", "timeout")
+_TERMINAL = ("ok", "error", "rejected", "cancelled", "timeout",
+             # 下面两个不是「失败」也不是「成功」，是两件不同的真话：
+             #   invalid —— 模型没交出结构化结果（换个措辞重来有救）
+             #   limited —— 真撞到了 max_steps（没设过就永远不会有）
+             "invalid", "limited")
 
 
 def _make_caller(url: str, token) -> Any:
@@ -98,6 +108,55 @@ def _sha(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
 
 
+#: pid → 此刻有几层工具在执行。
+#:
+#: 为什么不用 ``threading.local``（内核的环检测用的就是它）：工具跑在 LLM 的
+#: 执行线程上，那条线程的 dispatch 栈是空的 —— 于是 ``if pid in chain`` 永远为假，
+#: 内核看不见这条递归。而 pid 级计数器看得见，**也能看见从工具里踢出来的另一条
+#: 线程**。这里只做读数，不做闸：额度本身是人配的，递归烧到日额度就停。
+_DEPTH: dict[str, int] = {}
+_DEPTH_LOCK = threading.Lock()
+
+
+def depth_of(pid: str) -> int:
+    with _DEPTH_LOCK:
+        return _DEPTH.get(pid, 0)
+
+
+def _int_cfg(rt, pid: str, key: str) -> int | None:
+    """读一个整数型配置。**没写 = None = 不设限。**
+
+    与 ``DAILY_ROUNDS`` 那种「出厂默认额度」不同：这一族的值**没有默认** ——
+    「该不该限、限多少」是写 plugin.json 的那个人的判断，不是内核的。内核只在
+    真撞到限的时候如实说撞到了（``limited``），没撞到就什么都不说。
+    """
+    prog = rt.program(pid)
+    cfg = (getattr(prog, "manifest", None) or {}).get("llm")
+    cfg = cfg if isinstance(cfg, dict) else {}
+    raw = cfg.get(key)
+    if raw is None:
+        return None
+    try:
+        n = int(raw)
+    except (TypeError, ValueError):
+        return None
+    return n if n > 0 else None
+
+
+def _depth_enter(pid: str) -> None:
+    with _DEPTH_LOCK:
+        _DEPTH[pid] = _DEPTH.get(pid, 0) + 1
+
+
+def _depth_leave(pid: str) -> None:
+    with _DEPTH_LOCK:
+        left = _DEPTH.get(pid, 0) - 1
+        if left <= 0:
+            _DEPTH.pop(pid, None)
+        else:
+            _DEPTH[pid] = left
+
+
 class _Rejected(Exception):
     """**改一下就能成功**的那一类失败（没声明 / 额度用尽 / 没连上）。
 
@@ -106,17 +165,167 @@ class _Rejected(Exception):
     """
 
 
-class _Chan:
-    """一个程序的那条 LLM 连接（懒建、复用、可重连）。
+def _jsonschema_of(spec: dict) -> dict:
+    """最简 schema DSL → JSON Schema。
 
-    串行锁是**这个程序**的：同 pid 的两次 ask 排队，不同 pid 互不相干。
+        {"summary": "string", "topics": ["string"], "urgent": "boolean"}
+
+    为什么给一个 DSL 而不是要求调用方写完整 JSON Schema：写 ``["string"]`` 比写
+    ``{"type":"array","items":{"type":"string"}}`` 少一半错，而错的那一半**不会**
+    报错 —— 模型只是收不到正确的约束。认不出的写法原样透传（那是调用方自己的
+    schema，内核不该假装懂它）。
+    """
+    kinds = {"string": "string", "str": "string", "text": "string",
+             "int": "integer", "integer": "integer", "number": "number",
+             "bool": "boolean", "boolean": "boolean"}
+
+    def one(value):
+        if isinstance(value, dict):
+            props = {k: one(v) for k, v in value.items()}
+            return {"type": "object", "properties": props,
+                    "required": list(props)}
+        if isinstance(value, (list, tuple)):
+            return {"type": "array", "items": one(value[0]) if value else {}}
+        if isinstance(value, str):
+            kind = kinds.get(value.strip().lower())
+            return {"type": kind} if kind else {"type": "string",
+                                                "description": value}
+        return {}
+
+    return one(spec or {})
+
+
+def _check(schema: dict, data: dict) -> str | None:
+    """宿主侧的最小校验：**只查必填**。
+
+    类型交给服务端（它按 parameters 校验）；这里只在模型交出来的东西缺字段时
+    给一句能照着改的话 —— 那是 ``invalid`` 与 ``ok`` 的唯一分界。
+    """
+    for key in schema.get("required") or ():
+        if key not in data:
+            want = sorted((schema.get("properties") or {}))
+            return f"缺字段 `{key}`（这次要的是 {want}）"
+    return None
+
+
+class Toolset:
+    """一个会话带的**能力面快照**。默认空。
+
+    空面是**结构上的保证**：``functions=()`` 意味着模型拿不到任何函数，所以
+    「问一句话」这件事永远不可能递归调用自己 —— 这正是旧的 ``ask``。零漂移
+    因此是构造出来的：``ask`` 就是 ``Toolset.empty()`` 这个退化实例，不是
+    另一条代码路径（两套路径一定会漂，而漂的时候没有日志）。
+
+    ``spec`` 的三种取值（都来自 manifest，**缺省不设限**）：
+
+      * ``None`` / ``"self"`` → 这个程序自己的全部能力
+      * ``[]``                → 明确不给（旧行为）
+      * ``["a", "b"]``        → 点名（按 wire 名；缺哪个就报哪个，不静默少给）
     """
 
-    __slots__ = ("pid", "caller", "lock", "inflight", "last", "error", "rev")
+    __slots__ = ("caps", "spec", "finalize")
 
-    def __init__(self, pid: str) -> None:
+    def __init__(self, caps=(), spec=None, finalize=None) -> None:
+        self.caps = tuple(sorted(caps, key=lambda kv: kv[0]))
+        self.spec = spec
+        #: 交付口（JSON Schema）。``None`` = 这一轮只要文本。
+        self.finalize = finalize
+
+    def with_finalize(self, schema) -> "Toolset":
+        """要结构化结果：在声明里追加 ``emit_result``。**出口与工具分开。**"""
+        if not schema:
+            return self
+        return Toolset(self.caps, spec=self.spec,
+                       finalize=_jsonschema_of(dict(schema)))
+
+    @classmethod
+    def empty(cls) -> "Toolset":
+        """什么都没有的那一份 —— 与旧 ``functions=()`` 逐字节相同。"""
+        return cls()
+
+    @classmethod
+    def of(cls, rt, pid: str, spec=None) -> "Toolset":
+        """按 manifest 里的说法取一份面。**缺省 = 全量。**"""
+        caps = dict(rt.capabilities_of(pid))
+        if spec is None or spec == "self":
+            return cls(caps.items(), spec=spec)
+        names = [str(x) for x in (spec or ())]
+        missing = [n for n in names if n not in caps]
+        if missing:
+            raise _Rejected(
+                f"工具面里有 {missing}，但 `{pid}` 现在没有这些能力。"
+                f"可用的有 {sorted(caps)[:12]} —— 改 plugin.json 的 `llm.tools`。")
+        return cls(((n, caps[n]) for n in names), spec=spec)
+
+    @property
+    def empty_face(self) -> bool:
+        """真正的「什么都没有」：既没工具也没交付口 —— 旧的 ``ask``。"""
+        return not self.caps and self.finalize is None
+
+    def signature(self) -> tuple:
+        """面的指纹（含 desc/params/timeout/交付口）—— 它就是会话键的一半。
+
+        交付口也必须进来：两个 schema 不同的会话共用一条连接时，后声明的那条
+        会改掉前一条的 ``emit_result`` 参数面，而错在模型那一侧、本地无日志。
+        """
+        base = bridge.signature(dict(self.caps))
+        if self.finalize is None:
+            return base
+        return base + (("__finalize__",
+                        json.dumps(self.finalize, sort_keys=True,
+                                   ensure_ascii=False)),)
+
+    def declarations(self) -> tuple:
+        out = [bridge.declaration_of(cap) for _, cap in self.caps]
+        if self.finalize is not None:
+            out.append(FunctionDeclaration(
+                name="emit_result",
+                description=("交出最终结果。这是**唯一出口** —— 调用它之后就完成"
+                             "交付，别再调别的工具。"),
+                parameters=self.finalize,
+                metadata={"plugin": "", "fn": "emit_result"},
+            ))
+        return tuple(out)
+
+    def tools(self, handler) -> list:
+        out = [Tool(declaration=bridge.declaration_of(cap),
+                    fn=handler(cap.pid, cap.fn))
+               for _, cap in self.caps]
+        if self.finalize is not None:
+            out.append(Tool(declaration=self.declarations()[-1],
+                            fn=handler("", "emit_result")))
+        return out
+
+    def instructions(self, system: str | None = None) -> str:
+        """声明时用的默认自我认知。**空面说真话，有面不塞人格。**
+
+        空面就是旧的那句（模型确实一个函数都没有）；有面时给了 ``system`` 就用，
+        没给就陈述事实 —— 内核不替任何程序决定它是谁。
+        """
+        if self.empty_face:
+            return (system or _SELF)[:MAX_INSTRUCTIONS] or _SELF
+        return (system or _WITH_TOOLS)[:MAX_INSTRUCTIONS]
+
+
+class _Chan:
+    """一个会话：一条连接 + 一份已声明的工具面（懒建、复用、可重连）。
+
+    串行锁是**这条会话**的：同一份面的两次 ask 排队，不同面互不相干
+    （它们本来就是两条连接 —— ``declare`` 是全量的，共用的代价是静默串面）。
+    """
+
+    __slots__ = ("pid", "toolset", "caller", "lock", "inflight", "last",
+                 "error", "rev", "exec_", "declared", "job")
+
+    def __init__(self, pid: str, toolset: Toolset | None = None) -> None:
         self.pid = pid
+        self.toolset = toolset if toolset is not None else Toolset.empty()
         self.caller: Any = None
+        # 工具执行器：**懒建**。空面会话永远不会有它（没有工具可执行）。
+        self.exec_: bridge.SerialExecutor | None = None
+        self.declared: tuple = ()
+        #: 这条会话正在跑的那一轮。同会话串行，所以只有一个。
+        self.job: Job | None = None
         self.lock = asyncio.Lock()   # 3.10+ 起不绑定事件循环，可以在问的那一侧建
         self.inflight = 0
         self.last = 0.0
@@ -145,6 +354,17 @@ class Job:
     reuse: bool = False
     truncated: bool = False
     cancel_flag: bool = False
+    # ---- 会话模型补上的正式字段（以前是 getattr 动态挂上去的）----
+    prompt: str = ""                # 正文：不进日志、不进 as_dict（隐私默认关）
+    system: str | None = None
+    toolset: Any = None             # Toolset
+    conv: Any = None                # conv.Conv（历史；None = 无历史）
+    lease: tuple = ()               # (key, owner)：历史租约，终态时释放
+    data: dict | None = None        # schema 给了才有：模型交出来的那个对象
+    calls: list = field(default_factory=list)   # 钱花在哪几次调用上
+    steps: int = 0                  # 这一轮走了几步
+    depth: int = 0                  # 峰值：执行工具时这个 pid 有几层在跑
+    limited: bool = False           # 真撞到了 max_steps（没设过就永远 false）
     ev: threading.Event = field(default_factory=threading.Event)
 
     def as_dict(self) -> dict:
@@ -160,6 +380,11 @@ class Job:
             "elapsed_ms": self.elapsed_ms,
             "reuse": self.reuse,
             "truncated": self.truncated,
+            # 只增不改：旧调用方读旧键，新调用方读这三个
+            "data": self.data,
+            "calls": list(self.calls),
+            "steps": self.steps,
+            "depth": self.depth,
         }
 
 
@@ -271,6 +496,9 @@ class Service:
         self.cfg = dict(cfg or {})
         self._lock = threading.Lock()
         self._jobs: dict[str, Job] = {}
+        # 会话键 = (pid, 工具面指纹)。``_chans`` 是「空面会话」的兼容视图：
+        # 旧路径（ask）与门都按 pid 取它，语义正好是那条无工具面的连接。
+        self._sessions: dict[tuple, _Chan] = {}
         self._chans: dict[str, _Chan] = {}
         self._cache: dict[str, tuple[float, dict]] = {}
         self._usage = _Usage(self.root)
@@ -282,11 +510,34 @@ class Service:
     # ------------------------------------------------------------ 对外
     def ask(self, pid: str, prompt: str, *, system: str | None = None,
             tag: str = "") -> dict:
-        """投一个 job，**立刻**返回。返回 ``{"status":"queued","job":<id>}``。
+        """问一句，**立刻**返回。这是 ``turn(tools=[])`` 的退化壳。
 
-        被拒时返回 ``{"status":"rejected","text":<出路>}`` —— 原因要能照着改，
-        所以每一句都指名缺什么、在哪补。
+        零漂移是**构造**出来的，不是靠测试兜底：空工具面 + 无 schema + 无历史
+        ＝旧的 ``ask``，声明与请求逐字节相同（门 1 守的就是这一条）。
         """
+        return self._ask(pid, prompt, Toolset.empty(), system=system, tag=tag)
+
+    def turn(self, pid: str, prompt: str, *, tools=None, schema=None,
+             system: str | None = None, tag: str = "", conv=None) -> dict:
+        """一个 turn：可以带工具面、可以要结构化结果。**立刻**返回。
+
+        ``tools`` 缺省 ``None`` = 这个程序自己的**全部**能力（不设限是缺省，
+        内核不替你猜）；``[]`` = 明确不给；``["a"]`` = 点名。
+        ``schema`` 给了就在声明里追加 ``emit_result``，模型交出 ``data`` 才算
+        ``ok``；没交就是 ``invalid``（如实说，不假装成功）。
+
+        被拒时返回 ``{"status":"rejected","text":<出路>}`` —— 每一句都指明
+        哪条配置该改，让人自己能定位。
+        """
+        try:
+            ts = Toolset.of(self.rt, pid, tools).with_finalize(schema)
+        except _Rejected as exc:
+            return self._no(str(exc))
+        return self._ask(pid, prompt, ts, system=system, tag=tag, conv=conv)
+
+    def _ask(self, pid: str, prompt: str, toolset: Toolset, *,
+             system: str | None = None, tag: str = "", conv=None) -> dict:
+        """``ask`` 与 ``turn`` 的**同一份**实现 —— 一条路径，不是两条。"""
         prompt = str(prompt or "")
         if not prompt.strip():
             return self._no("问一句空话没有意义：prompt 不能为空")
@@ -304,7 +555,13 @@ class Service:
                             f"要么明天再来，要么让人在 plugin.json 里调大 "
                             f'`llm.daily_rounds`（现在是 {limit}）。')
 
-        chan = self._chan(pid)
+        chan = self._session(pid, toolset)
+        co = None
+        if conv:
+            try:
+                co = convs.Conv(self.root, pid, str(conv))
+            except ValueError as exc:
+                return self._no(str(exc))
         with self._lock:
             if chan.inflight >= 1 + QUEUE_PER_PID:
                 return self._no(f"这个程序已经有 1 轮在跑、{QUEUE_PER_PID} 轮在等 —— "
@@ -313,7 +570,8 @@ class Service:
             if truncated:
                 prompt = prompt[:MAX_PROMPT]
             system = (system or "")[:MAX_INSTRUCTIONS] or None
-            key = _sha(f"{pid}|{system or ''}|{prompt}")
+            key = _sha(f"{pid}|{toolset.signature()}|{conv or ''}|"
+                       f"{system or ''}|{prompt}")
             hit = self._cache.get(key)
             if hit and hit[0] > time.time():
                 self.rt.publish("llm.done", pid=pid, source="system",
@@ -323,14 +581,21 @@ class Service:
                 return out
             job = Job(id="llm-" + uuid.uuid4().hex[:12], pid=pid, tag=str(tag or ""),
                       prompt_chars=len(prompt), prompt_sha=_sha(prompt),
-                      created=time.time())
+                      created=time.time(), prompt=prompt, system=system,
+                      toolset=toolset, conv=co)
+            if co is not None:
+                held = uuid.uuid4().hex[:12]
+                if not convs.lease(co.key, held):
+                    return self._no(
+                        f"会话 `{conv}` 已经有另一轮在跑 —— 历史不能两个写者："
+                        f"同时追加会穿插成「A问、B问、B答、A答」，模型下一轮读到的"
+                        f"是错的因果。等它结束，或者换一个 conv 名字。")
+                job.lease = (co.key, held)
             job.truncated = truncated
             self._jobs[job.id] = job
             chan.inflight += 1
             self._gc()
-        # 系统提示词与正文分开存：正文**不进日志**（隐私默认关），只在 job 里
-        setattr(job, "_prompt", prompt)
-        setattr(job, "_system", system)
+        # 正文**不进日志**（隐私默认关），只在 job 里 —— 现在是正式字段了。
         self.rt.publish("llm.queued", pid=pid, source="system",
                         data={"job": job.id, "tag": job.tag,
                               "prompt_chars": job.prompt_chars,
@@ -406,7 +671,7 @@ class Service:
                 return
             self._closed = True
             loop = self._loop
-            chans = list(self._chans.values())
+            chans = list(self._sessions.values())
             pending = [j for j in self._jobs.values() if not j.ev.is_set()]
         # 先把还挂着的等待者叫醒。否则 ``stop`` 之后它们会一直等在 ``ev`` 上 ——
         # 不是崩溃，是「永远不知道已经结束了」。
@@ -427,6 +692,12 @@ class Service:
                 if caller is not None:
                     try:
                         await caller.close()
+                    except Exception:
+                        pass
+                ex, ch.exec_ = ch.exec_, None
+                if ex is not None:           # 工具执行线程跟着这条会话一起收
+                    try:
+                        ex.shutdown()
                     except Exception:
                         pass
             others = [t for t in asyncio.all_tasks() if t is not me]
@@ -465,12 +736,35 @@ class Service:
                     '"llm": {"daily_rounds": 50} 就有了（宿主不替你决定花谁的钱）。')
         return None
 
-    def _chan(self, pid: str) -> _Chan:
+    def _session(self, pid: str, toolset: Toolset | None = None) -> _Chan:
+        """按 ``(pid, 工具面)`` 取会话。
+
+        键必须带工具面：``declare`` 是**连接级全量声明**（aaas §3.2）—— 一个 pid
+        上同时跑「空面摘要」与「开面取数」时，谁后声明谁赢，而错在模型那一侧，
+        本地日志一切正常。这不是我们不想让它发生，是两条面共用一条连接就是错的。
+        """
+        ts = toolset if toolset is not None else Toolset.empty()
+        key = (pid, ts.signature())
         with self._lock:
-            ch = self._chans.get(pid)
+            ch = self._sessions.get(key)
+            if ts.empty_face and ch is not None:
+                live = self._chans.get(pid)
+                if live is not ch:
+                    # 有人 pop 掉了这条 pid 的兼容视图 —— 它的语义是「这条连接
+                    # 作废、下次重连」（门靠它换替身 Caller）。别让它变成空操作，
+                    # 否则下一个场景会拿到上一个场景的连接，特性完全不同。
+                    ch.caller = None
+                    ch.error = None
+                    ch.rev = ""
             if ch is None:
-                ch = self._chans[pid] = _Chan(pid)
+                ch = self._sessions[key] = _Chan(pid, ts)
+            if ts.empty_face:
+                self._chans[pid] = ch      # 兼容视图：旧路径按 pid 取空面会话
             return ch
+
+    def _chan(self, pid: str) -> _Chan:
+        """旧的取法 = 空面会话（``ask`` 走的就是它）。"""
+        return self._session(pid, Toolset.empty())
 
     def _job(self, pid: str, jid) -> Job | None:
         key = jid.get("job") if isinstance(jid, dict) else jid
@@ -538,9 +832,22 @@ class Service:
             secs = DEFAULT_JOB_TIMEOUT
         return max(5.0, min(secs, MAX_JOB_TIMEOUT))
 
+    def _int_cfg(self, pid: str, key: str) -> int | None:
+        """读一个整数型配置。**没写 = None = 不设限**（不是「用默认值」）。"""
+        return _int_cfg(self.rt, pid, key)
+
     def _finish(self, job: Job, status: str, *, text: str = "",
                 reason: str | None = None, note: str = "") -> None:
         """落终态 + 唤醒等待者 + 喊一声。**只在这里 set event**（唯一出口）。"""
+        # 租约先还，再喊人 —— 顺序反了就是一个**只在调度不利时出现**的 bug：
+        # ``ev.set()`` 会立刻唤醒等的人，它转头就投下一轮；而租约若等到
+        # ``_run`` 的 finally 才放，窗口期里下一轮会被自己的上一轮挡在门外
+        # （rejected，盘上只有一对）。门抓到过它：症状是「第一轮 ok、第二轮
+        # rejected」，而且时红时绿 —— 时序 bug 就是这副样子。
+        if job.lease:
+            _key, _owner = job.lease
+            job.lease = ()
+            convs.release(_key, _owner)
         job.status = status
         job.text = text or ""
         if reason:
@@ -550,7 +857,8 @@ class Service:
         job.elapsed_ms = int((time.time() - job.created) * 1000)
         job.ev.set()
         kind = {"ok": "llm.done", "rejected": "llm.rejected",
-                "cancelled": "llm.cancelled"}.get(status, "llm.error")
+                "cancelled": "llm.cancelled", "invalid": "llm.invalid",
+                "limited": "llm.limited"}.get(status, "llm.error")
         self.rt.publish(kind, pid=job.pid, source="system",
                         data={"job": job.id, "tag": job.tag, "status": status,
                               "reason": job.reason, "elapsed_ms": job.elapsed_ms,
@@ -558,8 +866,9 @@ class Service:
                               "tokens_out": job.tokens_out})
 
     async def _run(self, job: Job) -> None:
-        chan = self._chan(job.pid)
-        async with chan.lock:                       # 同 pid 串行：一个程序一次只问一句
+        chan = self._session(job.pid, job.toolset)
+        async with chan.lock:                       # 同一条会话串行：一次只跑一轮
+            chan.job = job
             job.status = "running"
             try:
                 async with self._sem:               # 全局并发：别把人家的 key 打爆
@@ -570,6 +879,9 @@ class Service:
                 self._finish(job, "error",
                              reason=f"{type(exc).__name__}: {exc}")
             finally:
+                chan.job = None
+                if job.lease:
+                    convs.release(*job.lease)   # 租约一定要放，异常路径也一样
                 chan.last = time.time()
                 with self._lock:
                     chan.inflight = max(0, chan.inflight - 1)
@@ -592,12 +904,18 @@ class Service:
             chan.error = (f"aaas-service 没连上（{url}）："
                           f"{type(exc).__name__}: {exc}")
             raise _Rejected(chan.error + " —— 等它起来，或让人在设置里改地址") from exc
+        ts = chan.toolset
         try:
-            rev, _ = await caller.declare(aaas.AgentDefinition(
-                revision=f"{self.cfg.get('revision', 'workspace-v1')}-{chan.pid}-llm",
-                instructions=_SELF,
-                functions=(),                      # 空工具面：结构上不可能递归
-            ))
+            rev, names = await caller.declare(
+                aaas.AgentDefinition(
+                    revision=(f"{self.cfg.get('revision', 'workspace-v1')}-"
+                              f"{chan.pid}-llm"),
+                    instructions=ts.instructions(),
+                    functions=ts.declarations(),
+                ),
+                tools=(() if ts.empty_face
+                       else ts.tools(self._tool_handler(chan))),
+            )
         except Exception as exc:
             try:
                 await caller.close()
@@ -608,11 +926,113 @@ class Service:
         chan.caller = caller
         chan.error = None
         chan.rev = str(rev)
+        chan.declared = tuple(names)
         return caller
 
+    def _tool_handler(self, chan: _Chan):
+        """这条会话的工具执行体：转给内核唯一入口。
+
+        为什么要有自己的一条执行器：会话的工具回调跑在 **LLM 的事件循环**上，
+        同步执行体在上面跑就会把心跳、取消、deadline 一起冻住 —— 与 Link 同一条
+        理由（``bridge.SerialExecutor``），不是新的一套。
+        """
+        if chan.exec_ is None:
+            chan.exec_ = bridge.SerialExecutor(f"llm-tool-{chan.pid}")
+        base = bridge.make_handler(
+            self.rt, chan.pid, chan.pid, chan.exec_,
+            lambda: bridge.Vision.of(chan.caller), source="agent")
+
+        def factory(pid: str, fn: str):
+            if fn == "emit_result":       # 出口不是能力：不 dispatch、不进审计
+                return self._finalize_handler(chan)
+            run = base(fn)
+
+            async def wrapped(**kw):
+                return await self._step(chan, fn, kw, run)
+
+            return wrapped
+
+        return factory
+
+    def _finalize_handler(self, chan: _Chan):
+        """``emit_result`` 的执行体：只把结果记在 job 上。
+
+        它是**协议位置**，不是某个程序的能力 —— 所以不进内核 dispatch，也不该
+        被审计成「模型调了某个插件」。宿主侧只查必填（``_check``），类型交给
+        服务端按 parameters 校验。
+        """
+        async def run(**kwargs):
+            job = chan.job
+            if job is None:
+                return FunctionResult(status="error",
+                                      parts=[Part.t("现在没有在跑的一轮")],
+                                      reason="no_turn")
+            started = time.time()
+            err = _check(chan.toolset.finalize or {}, kwargs)
+            job.calls.append({"name": "emit_result",
+                              "status": "rejected" if err else "ok",
+                              "ms": int((time.time() - started) * 1000)})
+            if err:
+                return FunctionResult(status="rejected",
+                                      parts=[Part.t(err)], reason=err)
+            job.data = dict(kwargs)
+            return FunctionResult(status="ok",
+                                  parts=[Part.t("已收到你交的结果。")])
+        return run
+
+    async def _step(self, chan: _Chan, fn: str, kwargs: dict, run):
+        """一次工具调用：记步、记账、记深度。**不设限就不拦。**
+
+        ``max_steps`` 用尽时回一个 ``rejected`` 的 FunctionResult —— 模型看到
+        的是一句「直接给结论」，而不是这一轮突然死掉；宿主这一侧则把终态记成
+        ``limited``，并且**附上完整 calls**：花了钱没结果，至少要让人看见钱花在哪。
+        """
+        job = chan.job
+        if job is None:                     # 不在某一轮里（理论上不会发生）
+            return await run(**kwargs)
+        limit = self._max_steps(chan.pid)
+        if limit is not None and job.steps >= limit:
+            job.limited = True
+            job.calls.append({"name": fn, "status": "limited", "ms": 0})
+            return FunctionResult(
+                status="rejected",
+                parts=[Part.t(f"这一轮的取数步数用尽（{limit} 步，"
+                              f"plugin.json 的 `llm.max_steps`）。"
+                              f"直接给结论，别再调工具。")],
+                reason="step_exhausted")
+        job.steps += 1
+        started = time.time()
+        _depth_enter(chan.pid)
+        try:
+            res = await run(**kwargs)
+        finally:
+            job.depth = max(job.depth, depth_of(chan.pid))
+            _depth_leave(chan.pid)
+        job.calls.append({"name": fn,
+                          "status": str(getattr(res, "status", "") or ""),
+                          "ms": int((time.time() - started) * 1000)})
+        return res
+
+    def _max_steps(self, pid: str) -> int | None:
+        """这一轮最多走几步工具。**缺省 None = 不限**（内核不替你定数）。"""
+        return _int_cfg(self.rt, pid, "max_steps")
+
+    def _conv_keep(self, pid: str) -> dict | None:
+        """历史裁剪口径。**缺省 None = 不裁。**
+
+        不裁是有意的缺省（内核不替人定数），代价是请求会一轮轮变长 ——
+        写 `conv_keep` 的程序自己负责。三个键都可选：
+        `{"msgs": 20, "chars": 8000, "ttl_h": 6}`。
+        """
+        prog = self.rt.program(pid)
+        cfg = (getattr(prog, "manifest", None) or {}).get("llm")
+        cfg = cfg if isinstance(cfg, dict) else {}
+        keep = cfg.get("conv_keep")
+        return keep if isinstance(keep, dict) else None
+
     async def _one(self, job: Job, chan: _Chan) -> None:
-        prompt = getattr(job, "_prompt", "") or ""
-        system = getattr(job, "_system", None)
+        prompt = job.prompt or ""
+        system = job.system
         caller = await self._caller(chan)
         cr = caller.connect_result
         note = ""
@@ -629,13 +1049,16 @@ class Service:
         else:
             kw_ins = None
 
+        # **历史每轮显式给**：有 conv 就给那份，没有就给空表。绝不能省略 ——
+        # SDK 在 stateless 下会自动把上一轮追加进 self.history（caller.py:503-508），
+        # 省略就等于把历史一轮轮攒起来：token 涨、结果漂，而且不报错。
+        history = (job.conv.load(self._conv_keep(job.pid))
+                   if job.conv is not None else [])
         kw: dict[str, Any] = {}
         if kw_ins is not None:
             kw["instructions"] = kw_ins
         if cr.stateless:
-            # **显式空历史，每轮都要**：SDK 在 stateless 下会自动把上一轮追加进
-            # self.history（caller.py:503-508），省略就等于把历史一轮轮攒起来。
-            kw["history"] = []
+            kw["history"] = history
 
         started = time.time()
         try:
@@ -648,7 +1071,7 @@ class Service:
             if kw_ins is not None:
                 kw["instructions"] = kw_ins
             if cr.stateless:
-                kw["history"] = []
+                kw["history"] = history     # 重连之后历史不变：它就是这一轮该带的那份
             turn = await caller.send(text, **kw)
         job.turn_id = turn.turn_id
         self._usage.add_round(job.pid)              # 受理即记一轮（请求已经出去了）
@@ -681,8 +1104,26 @@ class Service:
         state = getattr(final, "status", "") or ""
         if state == "completed":
             self._usage.add_tokens(job.pid, job.tokens_in, job.tokens_out)
-            self._remember(job, turn.text or "")
-            self._finish(job, "ok", text=turn.text or "", note=note)
+            if job.conv is not None:
+                # **整对写**：模型确实答了这一轮，历史才长一对。半句历史比没有更坏。
+                if not job.conv.append(prompt, turn.text or ""):
+                    note = ((note + " ") if note else "") + (
+                        "（历史没写进盘：这一轮接没上会话，下一轮也接不上 —— "
+                        "看 workspace/llm-conv/ 的权限与磁盘）")
+            limit = self._max_steps(job.pid)
+            if job.limited:
+                self._finish(job, "limited", text=turn.text or "", note=note,
+                             reason=(f"工具步数用尽（`llm.max_steps` = {limit}）："
+                                     f"模型没能给出结论。这一轮花了 {len(job.calls)} "
+                                     f"次调用 —— 看 `calls` 就知道花在哪一步。"))
+            elif chan.toolset.finalize is not None and job.data is None:
+                self._finish(job, "invalid", text=turn.text or "", note=note,
+                             reason=("模型没有交出结构化结果（它只回了一段话）。"
+                                     "schema 要的字段一个都没到 —— 换个措辞重来，"
+                                     "或者把 schema 收窄到两三个字段。"))
+            else:
+                self._remember(job, turn.text or "")
+                self._finish(job, "ok", text=turn.text or "", note=note)
         elif state == "cancelled":
             self._finish(job, "cancelled", text=turn.text or "",
                          reason="这一轮被取消了", note=note)
@@ -695,9 +1136,12 @@ class Service:
                          note=note)
 
     def _remember(self, job: Job, text: str) -> None:
-        """命中缓存的判据：同样的 pid+system+prompt。10 分钟内算同一次。"""
-        key = _sha(f"{job.pid}|{getattr(job, '_system', None) or ''}|"
-                   f"{getattr(job, '_prompt', '')}")
+        """命中缓存的判据：同样的 pid + 工具面 + system + prompt。10 分钟算同一次。
+
+        工具面必须进键：同一个问题在「空面」与「有工具」下答案可以完全不同。
+        """
+        sig = job.toolset.signature() if job.toolset is not None else ()
+        key = _sha(f"{job.pid}|{sig}|{job.system or ''}|{job.prompt}")
         if len(self._cache) > 200:
             cut = time.time()
             for k in [k for k, v in self._cache.items() if v[0] <= cut]:
@@ -706,16 +1150,20 @@ class Service:
             "status": "ok", "job": "", "text": text, "reason": None, "note": "",
             "tokens": {"in": job.tokens_in, "out": job.tokens_out},
             "model": "aaas-service", "tag": job.tag,
-            "elapsed_ms": 0, "reuse": True, "truncated": False})
+            "elapsed_ms": 0, "reuse": True, "truncated": False,
+            "data": job.data, "calls": list(job.calls),
+            "steps": job.steps, "depth": job.depth})
 
     async def _do_cancel(self, pid: str, turn_id: str) -> None:
-        chan = self._chans.get(pid)
-        if chan is None or chan.caller is None:
-            return
-        try:
-            await chan.caller.cancel(turn_id)
-        except Exception:
-            pass
+        # 一条 pid 现在可能有好几条会话（不同工具面）。cancel 只有那一条受理过
+        # 这个 turn 的连接有 —— 挨个问一遍，它们本来就是同一个程序的连接。
+        for chan in [c for c in self._sessions.values() if c.pid == pid]:
+            if chan.caller is None:
+                continue
+            try:
+                await chan.caller.cancel(turn_id)
+            except Exception:
+                pass
 
 
 class Face:
@@ -731,14 +1179,31 @@ class Face:
 
     def ask(self, prompt: str, system: str | None = None,
             tag: str = "") -> dict:
-        """问一句，**立刻**返回 ``{"status":"queued","job":<id>}``（不等模型）。
+        """问一句，**立刻**返回。这是 ``turn(tools=[])`` 的退化壳。
+
+        零漂移是构造的：空工具面 + 无 schema + 无历史 = 旧的 ``ask``，
+        声明与请求逐字节相同（selftest 门 1 守这一条）。
 
         为什么不等：插件后端就是程序的执行体，它串行在一条线程上。在这里等
         20 秒，堵住的不是这一次调用，是**整个程序**（心跳、取消帧都收不到）。
-
-        下一步：``ctx.llm.wait(那个 job)``。也可以用 ``ctx.llm.complete``。
         """
         return self._svc().ask(self._pid, prompt, system=system, tag=tag)
+
+    def turn(self, prompt: str, *, tools=None, schema=None,
+             system: str | None = None, tag: str = "", conv=None) -> dict:
+        """开一个 turn：可以带工具面、结构化出口、会话历史。**立刻**返回。
+
+        ``tools`` 缺省 ``None`` = 这个程序自己的**全部**能力（不设限是缺省）；
+        ``[]`` = 明确不给；``["a"]`` = 点名。``schema`` 给了就在声明里追加
+        ``emit_result``，模型交出 ``data`` 才算 ``ok``。
+        ``conv`` 给了就带历史 —— 同一个名字跨轮接得上，落盘在
+        ``workspace/llm-conv/<pid>/<name>.json``。
+
+        结果用 ``wait`` 取：``data``（程序用）、``text``（人看）、
+        ``calls``（钱花在哪几步）、``steps`` / ``depth``（读数）。
+        """
+        return self._svc().turn(self._pid, prompt, tools=tools, schema=schema,
+                                system=system, tag=tag, conv=conv)
 
     def wait(self, job, timeout: float = DEFAULT_WAIT) -> dict:
         """等结果。终态：``ok`` / ``error`` / ``cancelled`` / ``timeout`` /

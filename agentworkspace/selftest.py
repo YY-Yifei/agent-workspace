@@ -4743,6 +4743,149 @@ def _run() -> int:
         for _x in _rs[:4]:
             rt.llm.cancel("llmtest", _x.get("job"))
         time.sleep(0.4)
+
+        # ⑫ 会话模型（第62轮）：一个 turn 自带一张面，默认空、显式给
+        class _ToolCaller(_FakeCaller):
+            """会真的 ``await`` 那些 ``Tool.fn`` 的替身。
+
+            门验的是「模型调了之后我们做了什么」，所以它必须真的把工具调起来 ——
+            只记 params 的替身证明不了 step 计数、交付口和 limited。
+            """
+            instances: list = []
+            acts: list = []          # [("ping", {}), ("emit_result", {"summary": "s"})]
+
+            async def declare(self, definition, tools=()):
+                self.declared = definition
+                self.tools = list(tools)
+                return ("rev-1", tuple(d.name for d in definition.functions))
+
+            async def send(self, message, *, instructions=None, history=None,
+                           metadata=None):
+                self.sent.append({"message": message, "instructions": instructions,
+                                  "history": history})
+                tid = f"t{len(self.sent)}"
+                turn = aaas.Turn(tid)
+                self.turns.append(turn)
+                for name, args in list(type(self).acts):
+                    tool = next((t for t in getattr(self, "tools", [])
+                                 if t.declaration.name == name), None)
+                    if tool is not None:
+                        await tool.fn(**args)
+                turn._feed(aaas.Event(turn_id=tid, seq=1, kind="message.completed",
+                                      message_id="m1", parts=(aaas.Part.t("好"),)))
+                turn._feed(aaas.Event(
+                    turn_id=tid, seq=2, kind="turn.completed", status="completed",
+                    finish_reason="stop",
+                    usage=aaas.Usage(elapsed_ms=5, input_tokens=1,
+                                     output_tokens=1)))
+                return turn
+
+        # 门1：空面与旧的 ask 逐字节相同 —— 防漂移的唯一守卫
+        rt.llm._chans.pop("llmtest", None)
+        _FakeCaller.script[:] = [("ok", "答", (1, 1))]
+        _ra = rt.llm.ask("llmtest", "零漂移")
+        rt.llm.wait("llmtest", _ra.get("job"), 10)
+        _ca = rt.llm._chans["llmtest"].caller
+        check("空面会话 = 旧的 ask：functions 为空，instructions 就是那句真话",
+              _ca.declared.functions == ()
+              and _ca.declared.instructions == _Llm._SELF,
+              f"{len(_ca.declared.functions)} / "
+              f"{(getattr(_ca.declared, 'instructions', '') or '')[:24]}")
+
+        # 门2：两个不同的面 → 两条会话，各自声明各自的面
+        _Llm.CALLER_CLASS = _ToolCaller
+        rt.llm._chans.pop("llmtest", None)
+        _ToolCaller.acts[:] = [("llmtest_ping", {}), ("llmtest_ping", {})]
+        _rb = rt.llm.turn("llmtest", "带工具", tools=["llmtest_ping"])
+        _ob = rt.llm.wait("llmtest", _rb.get("job"), 10)
+        _face = next((c for c in rt.llm._sessions.values()
+                      if c.pid == "llmtest" and c.toolset.caps), None)
+        _cb = _face.caller if _face is not None else None
+        check("有面会话被受理了（额度与工具名都过）",
+              _rb.get("status") == "queued", str(_rb)[:140])
+        check("有面会话恰好声明点名的那个（不多不少）",
+              _cb is not None and _cb.declared is not None
+              and tuple(d.name for d in _cb.declared.functions) == ("llmtest_ping",),
+              str(_rb.get("status")) + " / " + str(
+                  [d.name for d in (getattr(_cb, "declared", None).functions
+                                    if getattr(_cb, "declared", None) else ())]))
+        check("空面与有面是**两条**会话（declare 是全量的，共用就会串面）",
+              _face is not None and rt.llm._chans.get("llmtest") is not _face
+              and len([c for c in rt.llm._sessions.values()
+                       if c.pid == "llmtest"]) >= 2,
+              str([(c.toolset.spec, len(c.toolset.caps))
+                   for c in rt.llm._sessions.values() if c.pid == "llmtest"]))
+
+        # 门3：schema 交了 → ok + data；没交 → invalid
+        _ToolCaller.acts[:] = [("emit_result", {"summary": "s"})]
+        _rc = rt.llm.turn("llmtest", "要结构化", schema={"summary": "string"})
+        _oc = rt.llm.wait("llmtest", _rc.get("job"), 10)
+        check("模型交了 → ok，且 data 就是那个对象（程序直接读字段）",
+              _oc.get("status") == "ok" and _oc.get("data") == {"summary": "s"},
+              f'{_oc.get("status")} / {_oc.get("data")} / '
+              f'{str(_oc.get("reason"))[:90]}')
+        check("交卷的那次调用记在 calls 里（不是黑箱）",
+              bool(_oc.get("calls")) and _oc["calls"][-1]["name"] == "emit_result",
+              str(_oc.get("calls")))
+        _ToolCaller.acts[:] = []
+        _rd = rt.llm.turn("llmtest", "不交卷", schema={"summary": "string"})
+        _od = rt.llm.wait("llmtest", _rd.get("job"), 10)
+        check("模型没交 → invalid（换措辞有救，不是 error，也不假装 ok）",
+              _od.get("status") == "invalid" and _od.get("reason"),
+              str(_od.get("status")) + " / " + str(_od.get("reason"))[:40])
+
+        # 门4/5：max_steps 设了才有限，没设就永远没有
+        _mkplug("llmstep", {"daily_rounds": 20, "timeout_s": 5, "max_steps": 1})
+        rt.scan()
+        rt.llm._chans.pop("llmstep", None)
+        _ToolCaller.acts[:] = [("llmstep_ping", {}), ("llmstep_ping", {})]
+        _re = rt.llm.turn("llmstep", "走两步", tools=["llmstep_ping"])
+        _oe = rt.llm.wait("llmstep", _re.get("job"), 10)
+        check("max_steps=1：第二步被拒，终态 limited（不是 ok，也不是 error）",
+              _oe.get("status") == "limited", f'{_oe.get("status")} / {str(_oe.get("reason"))[:120]}')
+        check("limited 附完整 calls（花了钱没结果，至少要知道花在哪）",
+              len(_oe.get("calls") or []) == 2
+              and [c["status"] for c in _oe["calls"]][-1] == "limited",
+              str(_oe.get("calls")))
+        check("没设 max_steps 的程序调两步仍然 ok（不设限就是不设限）",
+              _ob.get("status") == "ok" and len(_ob.get("calls") or []) == 2,
+              f"{_ob.get('status')} / {len(_ob.get('calls') or [])}")
+        check("depth 是读数：工具执行时这个 pid 有几层在跑（不是闸）",
+              (_ob.get("depth") or 0) >= 1, str(_ob.get("depth")))
+
+        # 门6：conv 落盘，且第二轮真的带上了第一轮
+        _Llm.CALLER_CLASS = _FakeCaller
+        rt.llm._chans.pop("llmtest", None)
+        _cf = WS / "llm-conv" / "llmtest" / "digest.json"
+        _cf.unlink(missing_ok=True)
+        _FakeCaller.script[:] = [("ok", "第一答", (1, 1)), ("ok", "第二答", (1, 1))]
+        _r1 = rt.llm.turn("llmtest", "第一问", tools=[], conv="digest")
+        _o1 = rt.llm.wait("llmtest", _r1.get("job"), 10)
+        _r2 = rt.llm.turn("llmtest", "第二问", tools=[], conv="digest")
+        _o2 = rt.llm.wait("llmtest", _r2.get("job"), 10)
+        _cc2 = rt.llm._chans["llmtest"].caller
+        # 失败时要说清「为什么」：没有终态的话，红只是一句「文件不在」，
+        # 读的人还得自己复现一遍才知道是被拒了还是写盘坏了。
+        _why = f'{_o1.get("status")}/{_o2.get("status")}'
+        _why += f' {str(_o1.get("reason") or "")[:50]}'
+        _hist = ((_cc2.sent or [{}])[-1] or {}).get("history") or []
+        check("conv 落盘：两轮之后盘上有两对（整对，不留半句）",
+              _cf.is_file() and len(json.loads(_cf.read_text(
+                  encoding="utf-8"))["turns"]) == 2, _why + " | " + str(_cf))
+        check("第二轮把第一轮整对带上了（问 + 答都在）",
+              len(_hist) == 2, _why + " | " + str(_hist)[:100])
+
+        # 门7：同一 conv 不并发
+        _FakeCaller.script[:] = [("hang",)]
+        _g1 = rt.llm.turn("llmtest", "占住", tools=[], conv="busy")
+        _g2 = rt.llm.turn("llmtest", "挤进来", tools=[], conv="busy")
+        check("同一 conv 不并发（历史两个写者会穿插成错的因果）",
+              _g2.get("status") == "rejected" and "写者" in (_g2.get("text") or ""),
+              str(_g2.get("text"))[:80])
+        rt.llm.cancel("llmtest", _g1.get("job"))
+        _cf.unlink(missing_ok=True)
+        (WS / "llm-conv" / "llmtest" / "busy.json").unlink(missing_ok=True)
+        time.sleep(0.3)
     finally:
         _Llm.CALLER_CLASS = _old_cls
         rt.llm.stop()
