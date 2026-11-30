@@ -123,7 +123,16 @@ STYLE_JS = """(() => {
   if (!f) return {__no_frame__: true};
   const d = f.contentDocument;
   if (!d) return {__no_doc__: true};
-  const isAw = (h) => (h || '').split('?')[0] === '/aw.css';
+  // ⚠ href 有两种形态：``link.getAttribute('href')`` 是**原样的写法**（可能是
+  // ``/aw.css``），而 ``styleSheets[i].href`` 是**解析后的绝对 URL**
+  // （``http://host:port/aw.css``）。只比字符串，契约那一份自己就会被数成「抄的」
+  // —— 于是每个老实引了 /aw.css 的页面都会被告知「你还有 27 处裸 hex」，
+  // 而那 27 处正是 aw.css 里的。判据只认路径，不认形态。
+  const isAw = (h) => {
+    if (!h) return false;
+    try { return new URL(h, d.baseURI).pathname === '/aw.css'; }
+    catch (e) { return h.split('?')[0] === '/aw.css'; }
+  };
   const links = [...d.querySelectorAll('link[rel~="stylesheet"]')];
   const scripts = [...d.querySelectorAll('script[src]')];
   let hex = 0, tok = 0, sb = 0, sheets = 0, unreadable = 0;
