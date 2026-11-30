@@ -158,7 +158,7 @@ ctx.llm.usage()                              # 今日轮数 / tokens（读不到
 
 让它「知道自己有」这件事也由宿主负责：`{{services}}` 按四态如实写进每个程序的自我认知
 （可用 / 未声明 / 不通 / 这个面没有），`self_whoami` 里还有一行状态可以问。
-细节与验收见 [`docs/llm.md`](docs/llm.md)，可直接抄的范式是 `plugins/imdigest/`。
+细节与验收见 [`docs/llm.md`](docs/llm.md)，可直接抄的范式是 `workspace/plugins/imdigest/`（**运行时目录是 `workspace/plugins/`**，不是仓库根的 `plugins/`）。
 
 ## 版本化（`[vcs]`）
 
