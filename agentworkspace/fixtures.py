@@ -126,6 +126,14 @@ def build(tmp: Path, src: Path | None = None) -> Path:
     (dst / "prompts").mkdir(parents=True, exist_ok=True)
     if not (dst / "prompts" / "assistant.md").is_file():
         (dst / "prompts" / "assistant.md").write_text(STUB_ASSISTANT, encoding="utf-8")
+    if not (dst / "prompts" / "plugin.md").is_file():
+        # 装好的包里没有 `workspace/prompts/plugin.md`（工作台是用户数据，不随包走），
+        # 真实运行时会退回 `link.FALLBACK_PLUGIN`。这里把那份退化落成桩：
+        # 临时工作台要么有真模板（仓库里跑），要么有这个桩 —— **一定有**。
+        # 于是门不必猜「这个环境里它存不存在」（0.6.0 就是在这儿崩的：
+        # 一条门直接读它，装好的包上不是红，是整轮崩溃）。
+        from .link import FALLBACK_PLUGIN
+        (dst / "prompts" / "plugin.md").write_text(FALLBACK_PLUGIN, encoding="utf-8")
 
     for pid, meta, backend in (
         ("pomodoro", {"id": "pomodoro", "title": "番茄钟",

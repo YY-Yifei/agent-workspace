@@ -26,7 +26,7 @@ from typing import Literal, Optional
 from urllib.request import Request, urlopen
 
 from . import fixtures, kernel, server, toolbox
-from .link import Hub, Link
+from .link import FALLBACK_PLUGIN, Hub, Link
 from .server import App, serve
 
 WS = Path(__file__).resolve().parent.parent / "workspace"
@@ -4358,9 +4358,16 @@ def _run() -> int:
     # ② 下一轮就生效：它自己的上下文里有这一段，而且**排在平台规矩之后**
     _ins = Link(rt, WS, {}, _pid).instructions()
     check("下一轮的自我认知里就有这一段", "别问参数" in _ins, _ins[-100:])
+    # 判「追加而不是替换」，**不能锚在模板的原话上**：`workspace/prompts/plugin.md`
+    # 是用户数据、不随包走，装好的包里用的是 `link.FALLBACK_PLUGIN`。原来这里是
+    # `"你是谁" in _ins`（那份模板的第一句）—— 于是这条门在装好的包上必红，
+    # 红的不是产品，是运行它的地方（0.6.0 实测：652 通过 / 1 失败）。
+    # 锚结构：平台段在前（且写着这个 pid），自己的规矩段在后。
+    _head58 = "# 你自己的规矩（agent.md）"
+    _plat = _ins.split(_head58)[0] if _head58 in _ins else ""
     check("平台规矩在前、自己的规矩在后（追加，不是替换）",
-          ("你自己的规矩" in _ins and "你是谁" in _ins
-           and _ins.index("你是谁") < _ins.index("你自己的规矩")), _ins[:40])
+          bool(_plat.strip()) and _pid in _plat and _head58 in _ins
+          and _ins.index(_head58) < _ins.index("别问参数"), _ins[:40])
     _tail_ins = _ins[_ins.index("你自己的规矩"):][:80] if "你自己的规矩" in _ins else ""
     check("自己的规矩带位置标记：不能推翻上面", "不能" in _tail_ins, _tail_ins)
     check("指令不再说「你不能造程序」（上一版那句是谎）", "你不能造程序" not in _ins)
@@ -4702,13 +4709,25 @@ def _run() -> int:
 
         # ⑩b 老工作台的模板里没有 {{services}}（workspace/ 是用户数据，升级不覆盖）。
         # 缺了就追加 —— 否则这个功能在**已经存在的**程序上静默失效。
+        #
+        # **前提由这条门自己造。** 从仓库跑时 `workspace/prompts/plugin.md` 是有的
+        # （临时工作台是它的只读副本）；从**装好的包**跑时没有（工作台是用户数据，
+        # 不随包走，`fixtures.build` 只补 assistant.md 的桩）—— 靠环境给的前提，
+        # 这条门在装好的包上不是「一条红」，而是整轮崩溃（0.6.0 就是这么发出去的）。
+        # 判据：门必须自己准备它要判的东西。
         _pt = WS / "prompts" / "plugin.md"
-        _bak = _pt.read_text(encoding="utf-8")
+        _pt.parent.mkdir(parents=True, exist_ok=True)
+        _had = _pt.is_file()
+        _bak = _pt.read_text(encoding="utf-8") if _had else None
+        _legacy = (_bak if _bak is not None else FALLBACK_PLUGIN).replace("{{services}}", "")
         try:
-            _pt.write_text(_bak.replace("{{services}}", ""), encoding="utf-8")
+            _pt.write_text(_legacy, encoding="utf-8")
             _ins_old = Link(rt, WS, {}, "llmtest").instructions()
         finally:
-            _pt.write_text(_bak, encoding="utf-8")
+            if _had:
+                _pt.write_text(_bak, encoding="utf-8")
+            else:
+                _pt.unlink(missing_ok=True)
         check("老模板没有 {{services}} 时也补上了（新东西不能只在全新安装里生效）",
               "ctx.llm.ask" in _ins_old, _ins_old[-200:])
 
