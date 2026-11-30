@@ -976,6 +976,33 @@ def _run() -> int:
           "if (on && inChat)" in _fs and "activeElement.id === 'chattab'" in _fs,
           f"setFold 体 {len(_fs)} 字符")
 
+    # ---- 第55轮的账：那一排装不下时把最右边那枚**切掉**了
+    # 真截图看出来的：默认 380px 恰好装得下，可面板能被拖到 300（clampChatW 下限）、
+    # 窗口窄时还会被 max-width 压到 min-width 280 —— 那时这一排内容 312.7px，
+    # 「收起对话」整枚落到面板外，再被 #stage{overflow:hidden} 切掉。
+    # 押「默认宽度恰好放得下」不是判据，是运气：拖一下、换个窗口、名字长一点就翻车。
+    check("header 装不下就换行（不给「恰好放下」这种运气留位置）",
+          re.search(r"\.chat header\{[^}]*flex-wrap:wrap", html) is not None, "")
+    check("右侧控件成一组（换行时整组走，不会断在半句里）",
+          ".hctl{display:flex" in html and 'class="hctl"' in html, "")
+    check("面板窄了先舍描述 —— 按面板自己的宽度判断，不猜窗口宽",
+          "container-type:inline-size" in html
+          and "@container (max-width: 340px)" in html
+          and ".chat header>.desc{display:none}" in html, "")
+    check("描述有类名，且选择器用 > 限定（别把开关上的字一起吃掉）",
+          'class="desc"' in html and ".chat header>.desc{" in html, "")
+    check("再窄把开发者开关上那三个字舍掉（滑块留着，title 里写着它是什么）",
+          'class="devt"' in html and ".dev .devt{display:none}" in html, "")
+    check("长插件名自己缩成省略号，不把按钮顶出去",
+          re.search(r"\.chat header>b\{[^}]*flex:0 1 auto[^}]*text-overflow:ellipsis",
+                    html) is not None, "")
+    _dev = re.search(r"\n  \.dev\{([^}]*)\}", html)
+    _hctl = re.search(r"\n  \.hctl\{([^}]*)\}", html)
+    check("右边只留一个推手（.dev 的 margin-left:auto 交回 .hctl —— 两处各推一次会撕成两段）",
+          bool(_dev) and "margin-left:auto" not in _dev.group(1)
+          and bool(_hctl) and "margin-left:auto" in _hctl.group(1),
+          f"dev={(_dev.group(1)[:40] if _dev else None)}")
+
     print("[15] 智能体对话渲染 Markdown —— 分流、安全、打包三处都得在")
     mdpath = Path(__file__).resolve().parent / "web" / "md.js"
     mdsrc = mdpath.read_text(encoding="utf-8") if mdpath.is_file() else ""
@@ -1255,6 +1282,14 @@ def _run() -> int:
           and "dev_style_guide()" in _sf, "")
     check("样式事实三项都数（引没引 / 裸 hex / 自写滚动条）",
           all(k in _gpc.STYLE_JS for k in ("aw_css", "::-webkit-scrollbar", "--aw-")), "")
+    # 判据本身必须认得出「契约那一份」，否则它会把自己数成抄的：
+    # ``styleSheets[i].href`` 是**解析后的绝对 URL**（http://host:port/aw.css），
+    # 而 ``getAttribute('href')`` 是原样的 ``/aw.css``。只比字符串 → 每个老实引了
+    # aw.css 的页面都会被告知「你还有 27 处裸 hex」，而那 27 处正是 aw.css 里的。
+    # 这条门盯的是**按路径判定**，不是按写法判定。
+    check("样式判据按路径认 /aw.css（绝对 URL 也算契约那一份，不被数成抄的）",
+          "new URL(h, d.baseURI).pathname === '/aw.css'" in _gpc.STYLE_JS
+          and "isAw(href)" in _gpc.STYLE_JS, "")
 
     # ── 对话闸门（第十二轮）。这一节守的是**四类会静默失效的错法**：
     #   (a) 忙碌判断散在多处 → 总有一处忘了改，两轮并发就从那儿进来；

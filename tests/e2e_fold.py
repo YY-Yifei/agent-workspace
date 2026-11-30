@@ -325,6 +325,103 @@ def main() -> int:
               abs(w_chat2 - w_chat0) <= 2, f"{w_chat0} → {w_chat2}")
         page.screenshot(path=str(tmp / "unfolded.png"))
 
+        # ---------------------------------------------------------- 相位九：几何
+        print("\n== 相位九：header 这一排不被切（第55轮的账）==")
+        # 判据：**不是**「元素在不在 DOM 里」，而是「它的右边界在不在面板内容区之内」。
+        # 真症状来自用户的真截图：面板窄时「收起对话」整枚落到面板外，被
+        # #stage{overflow:hidden} 切掉 —— 看起来像少了一个按钮。
+        # 门判症状（越界 / scrollWidth 溢出），不判修法 —— 换个修法只要不被切就该绿。
+        GEO = """() => {
+          const h = document.querySelector('.chat header');
+          const chat = document.querySelector('#chatpane');
+          const pad = 16;
+          const cr = chat.getBoundingClientRect();
+          const hi = cr.right - pad + 0.5, lo = cr.left + pad - 0.5;
+          const out = [...h.querySelectorAll('button, .dev')].filter((e) => {
+            const r = e.getBoundingClientRect();
+            return r.width > 0 && (r.right > hi || r.left < lo);
+          }).map((e) => e.id || e.className);
+          const btn = document.querySelector('#foldbtn');
+          const br = btn ? btn.getBoundingClientRect() : {width: 0, right: -1};
+          const vis = (s) => { const e = h.querySelector(s);
+            return !!e && getComputedStyle(e).display !== 'none'
+                        && e.getBoundingClientRect().width > 0; };
+          return {chatW: Math.round(cr.width), ovf: h.scrollWidth - h.clientWidth,
+                  out: out, btnW: Math.round(br.width),
+                  btnInside: br.right <= hi && br.right > 0,
+                  desc: vis('.desc'), devt: vis('.devt'),
+                  hdrH: Math.round(h.getBoundingClientRect().height)};
+        }"""
+        reset_w = ("() => { const s = document.querySelector('.split');"
+                   " if (s) s.style.removeProperty('--chatw'); }")
+        force_w = ("(w) => { const s = document.querySelector('.split');"
+                   " if (s) s.style.setProperty('--chatw', w + 'px'); }")
+        page.evaluate(reset_w)
+        page.wait_for_timeout(200)
+        base = page.evaluate(GEO)
+        check("先把默认宽度量一遍（后面拿它当行高基线）", base["btnInside"] is True,
+              str(base))
+        for w in (380, 340, 320, 300, 280):
+            page.evaluate(reset_w)
+            page.evaluate(force_w, w)
+            page.wait_for_timeout(150)
+            g = page.evaluate(GEO)
+            check(f"面板 {w}px：没有一个控件越出面板内容区", g["out"] == [], str(g["out"]))
+            check(f"面板 {w}px：这一排没有横向溢出（scrollWidth≤clientWidth）",
+                  g["ovf"] <= 1, f"ovf={g['ovf']}")
+            check(f"面板 {w}px：收起按钮完整在位（宽 {g['btnW']}px，右边界在内容区内）",
+                  g["btnInside"] and g["btnW"] >= 26, str(g))
+            # 换行是**兜底**不是常态：允许最多两排，但不许「一排还装不下还硬挤」
+            check(f"面板 {w}px：最多两排（换行是兜底，不是常态）",
+                  g["hdrH"] <= base["hdrH"] * 2, f"{base['hdrH']} → {g['hdrH']}")
+        page.evaluate(force_w, 380)
+        page.wait_for_timeout(150)
+        g = page.evaluate(GEO)
+        check("宽的时候该有的都还在（描述与「开发者」三个字回来了）",
+              g["desc"] is True and g["devt"] is True, str(g))
+        page.evaluate(force_w, 280)
+        page.wait_for_timeout(150)
+        g = page.evaluate(GEO)
+        check("窄的时候先舍的是装饰：描述与「开发者」三个字让位",
+              g["desc"] is False and g["devt"] is False, str(g))
+
+        # 产品自己的路径：中缝上按 →，一路缩到不能再小 —— 人拖到最窄走的就是这条
+        page.evaluate(reset_w)
+        page.wait_for_timeout(150)
+        page.focus("#gutter")
+        prev, w_last, guard = -1, -1, 0
+        while guard < 20:
+            guard += 1
+            page.keyboard.press("ArrowRight")
+            page.wait_for_timeout(80)
+            w_last = page.evaluate(GEO)["chatW"]
+            if w_last == prev:
+                break
+            prev = w_last
+        g = page.evaluate(GEO)
+        check(f"键盘缩到下限（{w_last}px）之后：收起按钮仍然完整在位",
+              g["btnInside"] and g["btnW"] >= 26 and g["out"] == [] and g["ovf"] <= 1,
+              str(g))
+        page.screenshot(path=str(tmp / "narrow.png"))
+        page.click("#foldbtn")
+        page.wait_for_timeout(250)
+        check("在最窄处点它还是折得起来（按钮不只是「看得见」，还得「按得动」）",
+              folded(page) is True, str(trail(page)))
+        page.click("#chattab")
+        page.wait_for_timeout(250)
+
+        # 窗口本身很窄的时候（面板被 max-width 压下去）
+        page.evaluate(reset_w)
+        page.set_viewport_size({"width": 760, "height": 700})
+        page.wait_for_timeout(400)
+        g = page.evaluate(GEO)
+        check("窗口窄到 760px：一样不被切", g["out"] == [] and g["btnInside"] is True
+              and g["ovf"] <= 1, str(g))
+        page.set_viewport_size({"width": 1180, "height": 800})
+        page.wait_for_timeout(400)
+        page.evaluate(reset_w)
+        page.wait_for_timeout(200)
+
         check("整场没有 JS 报错（页面上一个异常都没冒出来）", not errs, str(errs[:3]))
         ctx.close()
         br.close()

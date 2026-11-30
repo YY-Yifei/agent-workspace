@@ -108,7 +108,11 @@
   .native b{color:var(--ink);font-weight:600;font-size:15px}
   /* 对话面板的宽度是一个变量：拖着走就是它，刷新还是它 */
   .chat{flex:0 0 var(--chatw,380px);width:var(--chatw,380px);min-width:280px;
-    max-width:calc(100% - 240px);display:flex;flex-direction:column;background:var(--bg)}
+    max-width:calc(100% - 240px);display:flex;flex-direction:column;background:var(--bg);
+    /* 让 header 能按**面板自己的宽度**决定舍什么（容器查询，不用猜窗口宽）。
+       子元素都是 static，唯一绝对定位的 .pends .pk button 有 .pk{position:relative}
+       作基准 —— containment 不会改变它。 */
+    container-type:inline-size}
   .solo .chat{flex:1 1 auto;width:auto;max-width:none}
   /* 折叠：人想把程序页面看全，对话就该让开 —— 但必须**让得回来**。
      用**类**表达折叠，不用 hidden 属性：`.chat{display:flex}` 是作者样式，
@@ -139,16 +143,41 @@
      对齐（inline-flex 的首行基线），于是那枚开关比同排的按钮高出 3px —— 一条
      顶端参差的行比一排居中的行难读。标题与描述同字号，center 与 baseline
      对它们没有任何区别。 */
+  /* header 这一排：装得下就一排（一贯的样子）；装不下就**换行**，绝不切。
+     ⚠ 第55轮的账：这一排的最小内容宽 296.7px，加左右内边距 312.7px；而 .chat 能被
+       拖到 300px（clampChatW 的下限），窗口窄时还会被 max-width 压到 min-width 280px。
+       于是最右边那枚（收起对话）整枚落到面板外，再被 #stage{overflow:hidden} 切掉 ——
+       症状就是「按钮没展示全」。以前这里押的是「默认 380px 恰好装得下」，
+       那不是判据，是运气：拖一下、换个窗口宽、插件名长一点，它就不成立了。
+       现在三层让步，顺序固定：舍描述 → 缩名字 → 换行。 */
   .chat header{display:flex;align-items:center;gap:8px;padding:12px 16px;
-    border-bottom:1px solid var(--line);font-size:13px;color:var(--dim)}
-  .chat header b{color:var(--ink);font-weight:600;font-size:13px;white-space:nowrap;
-    flex:0 0 auto}
-  /* 标题不许折行：加了开关之后中文会被挤成一列字（真截图里踩到的）。
-     要缩的是描述，不是名字。 */
-  .chat header span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+    border-bottom:1px solid var(--line);font-size:13px;color:var(--dim);
+    flex-wrap:wrap;row-gap:6px;min-width:0}
+  /* 名字：长插件名不许把按钮顶出去 —— 先让它自己缩成省略号。
+     标题不许折行：加了开关之后中文会被挤成一列字（真截图里踩到的）。 */
+  .chat header>b{color:var(--ink);font-weight:600;font-size:13px;white-space:nowrap;
+    flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis}
+  /* 描述：装饰品，第一个让位。要缩的是描述，不是名字。 */
+  .chat header>.desc{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
     min-width:0;flex:1 1 auto}
-  /* 开发者模式：一枚开关，不是一页设置。放不下就不解释，悬停给一句话 */
-  .dev{margin-left:auto;flex:0 0 auto;display:inline-flex;align-items:center;gap:6px;cursor:pointer;
+  /* 右侧控件成**一组**：真要换行时整组一起走，不会断成「会话」在上一排、
+     「开发者 版本 »」在下一排那种断在半句里的样子。 */
+  /* flex:0 **1** auto —— 那个 1 不是随手写的：变异验证里把它写成 0 时，
+     这一组缩不了，换到自己那一排之后仍按 max-content 撑开 6.7px，照样越界。
+     「换行兜底」要能兜住，前提是它先**肯缩**；内部的 flex-wrap 才有机会生效。 */
+  .hctl{display:flex;align-items:center;gap:8px;margin-left:auto;flex:0 1 auto;
+    flex-wrap:wrap;justify-content:flex-end;min-width:0}
+  /* 面板窄到一排放不下时，先舍两样**装饰**：描述，以及开发者开关上的三个字
+     （滑块留着，title 里写着它是什么；开关的可点面积不变）。
+     舍完这一排 246.7px —— 300px 的下限装得下；万一还不够（大字号 / 缩放），
+     上面那条 flex-wrap 兜底。两条合起来，「按钮被切掉」在结构上不再可能。 */
+  @container (max-width: 340px){
+    .chat header>.desc{display:none}
+    .dev .devt{display:none}
+  }
+  /* 开发者模式：一枚开关，不是一页设置。放不下就不解释，悬停给一句话。
+     （margin-left:auto 交给了 .hctl —— 两处各推一次会把这一排撕成两段） */
+  .dev{flex:0 0 auto;display:inline-flex;align-items:center;gap:6px;cursor:pointer;
     font-size:12px;color:var(--dim);user-select:none;white-space:nowrap}
   .dev input{display:none}
   .dev i{width:26px;height:15px;border-radius:9px;background:var(--line);position:relative;
@@ -700,14 +729,16 @@ function paintStage(force) {
       ><b aria-hidden="true">\u2039</b><span>对话</span></button>`;
   stage.innerHTML = `<div class="split${solo ? ' solo' : ''}">${pane}${gutter}
     <aside class="chat" id="chatpane">
-      <header>${esc(p.icon || '')}<b>${esc(p.title)}</b><span>${esc(p.description || '')}</span>
+      <header>${esc(p.icon || '')}<b>${esc(p.title)}</b><span class="desc">${esc(p.description || '')}</span>
+        <div class="hctl">
         <button type="button" class="vbtn" id="newbtn"
                 title="新建会话（直接开，不用先打开会话面板）" aria-label="新建会话">＋</button>
         <button type="button" class="vbtn" id="sessbtn" title="会话：新建 / 切换 / 改名 / 删除">会话</button>
-        ${p.id === 'assistant' ? '' : `<label class="dev${p.dev ? ' on' : ''}" title="打开后它能读写工作台里的文件、改自己的代码（碰不到别的程序）"><input type="checkbox" id="devsw"${p.dev ? ' checked' : ''}><i></i>开发者</label><button type="button" class="vbtn" id="verbtn" title="看这个程序的版本历史 / 退回去">版本</button>`}
+        ${p.id === 'assistant' ? '' : `<label class="dev${p.dev ? ' on' : ''}" title="打开后它能读写工作台里的文件、改自己的代码（碰不到别的程序）"><input type="checkbox" id="devsw"${p.dev ? ' checked' : ''}><i></i><span class="devt">开发者</span></label><button type="button" class="vbtn" id="verbtn" title="看这个程序的版本历史 / 退回去">版本</button>`}
         ${solo ? '' : `<button type="button" class="vbtn" id="foldbtn"
                 title="收起对话面板（Ctrl+\\）" aria-label="收起对话面板"
                 aria-expanded="true" aria-controls="chatpane">»</button>`}
+        </div>
       </header>
       <div id="thread"></div>
       <form class="composer" id="composer">
