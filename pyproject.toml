@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "open-agent-workspace"
-version = "0.5.1"
+version = "0.6.0"
 description = "桌面 Agent 工作台内核：一个目录约定、一条 dispatch、一条事件流、一份能力面"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -65,4 +65,14 @@ include = ["agentworkspace*"]
 namespaces = false
 
 [tool.setuptools.package-data]
-agentworkspace = ["web/*.html", "web/*.js", "web/*.css", "assets/*.ico"]
+agentworkspace = [
+  "web/*.html",
+  "web/*.js",
+  "web/*.css",
+  "assets/*.ico",
+  # 示例插件：README 与 docs/llm.md 都指着它，它就必须真的在包里
+  # （上一版它只存在于开发机的 workspace/ 里，而那个目录被 gitignore）。
+  "examples/imdigest/*.json",
+  "examples/imdigest/*.py",
+  "examples/imdigest/ui/*",
+]

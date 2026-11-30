@@ -18,4 +18,6 @@ recursive-include tests *.js
 # 才是「怎么验」的正文。只带 .js 的话，从 sdist 拿到的人只有前端的规格，
 # 后端的验收线一条也看不见 —— 上一版就是这么缺的。
 recursive-include tests *.py
+# 示例插件（agentworkspace/examples/imdigest/）：文档指着它，sdist 里也得有。
+recursive-include agentworkspace/examples *.json *.py *.html *.css *.js
 global-exclude __pycache__ *.py[cod] *.log

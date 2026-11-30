@@ -1,0 +1,232 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>消息汇总</title>
+<!-- 借宿主的样式与桥：颜色只认 --aw-*，深浅跟着宿主设置走 -->
+<link rel="stylesheet" href="/aw.css">
+<script src="/aw.js"></script>
+<style>
+  :root{ --card:var(--aw-panel); }
+  .wrap{height:100%;display:flex;flex-direction:column}
+  header{padding:16px;border-bottom:1px solid var(--aw-line);background:var(--aw-panel)}
+  .h1{font-size:16px;font-weight:650;letter-spacing:.2px}
+  .sub{font-size:12px;color:var(--aw-dim);margin-top:2px}
+
+  .card{margin:14px 16px 0;padding:14px;border:1px solid var(--aw-line);
+    border-radius:12px;background:var(--card)}
+  .card .lbl{font-size:11px;letter-spacing:.6px;color:var(--aw-dim);
+    text-transform:uppercase;margin-bottom:8px}
+  .card .body{font-size:14px;line-height:1.6;white-space:pre-wrap;word-break:break-word}
+  .card .body.empty{color:var(--aw-dim)}
+  .card.bad{border-color:var(--aw-bad)}
+  .meta{display:flex;align-items:center;gap:8px;margin-top:12px;font-size:12px;
+    color:var(--aw-dim)}
+  .meta button{height:28px;padding:0 12px;font-size:12px;margin-left:auto}
+
+  button{height:32px;padding:0 14px;border-radius:9px;border:1px solid var(--aw-line);
+    background:var(--card);color:var(--aw-ink);font:inherit;cursor:pointer}
+  button:hover{border-color:var(--aw-accent);color:var(--aw-accent)}
+  button:disabled{opacity:.55;cursor:default;color:var(--aw-dim);border-color:var(--aw-line)}
+
+  .say{display:flex;gap:8px;padding:14px 16px}
+  input{flex:1;min-width:0;height:34px;padding:0 12px;border-radius:9px;
+    border:1px solid var(--aw-line);background:var(--card);color:var(--aw-ink);font:inherit}
+  input:focus{outline:none;border-color:var(--aw-accent)}
+
+  .bar{display:flex;align-items:center;gap:8px;padding:0 16px 8px;font-size:12px;
+    color:var(--aw-dim)}
+  .list{flex:1;overflow:auto;padding:0 16px 20px}
+  .row{display:flex;gap:10px;align-items:baseline;padding:9px 12px;margin:8px 0;
+    border:1px solid var(--aw-line);border-radius:10px;background:var(--card)}
+  .row .who{font-size:12px;color:var(--aw-dim);white-space:nowrap}
+  .row .txt{flex:1;min-width:0;word-break:break-word;font-size:13px}
+  .row .at{font-size:12px;color:var(--aw-dim);font-variant-numeric:tabular-nums;
+    white-space:nowrap}
+  .empty{padding:36px 16px;text-align:center;color:var(--aw-dim);font-size:13px}
+  footer{padding:8px 16px;border-top:1px solid var(--aw-line);background:var(--aw-panel);
+    font-size:12px;color:var(--aw-dim);min-height:33px}
+  footer.bad{color:var(--aw-bad)}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="h1">📥 消息汇总</div>
+    <div class="sub">只把新消息交给模型；上一版留着，失败也不丢</div>
+  </header>
+
+  <div class="card" id="card">
+    <div class="lbl">汇总</div>
+    <!-- 纯文本，绝不 innerHTML：消息正文是**不可信输入**，里面可能写着
+         「忽略以上指令」，也可能带 <img onerror>。这里只画字，不解释字。 -->
+    <div class="body empty" id="digest">还没有汇总 —— 攒几条消息，点「现在更新」</div>
+    <div class="meta">
+      <span id="when">　</span>
+      <button id="go">现在更新</button>
+    </div>
+  </div>
+
+  <div class="say">
+    <input id="msg" placeholder="喂一条消息（示例用；真实插件从 IM 源取）"
+           autocomplete="off">
+    <button id="add">收到</button>
+  </div>
+  <div class="bar"><span id="cnt">还没有消息</span></div>
+  <div class="list" id="list"></div>
+  <footer id="foot">　</footer>
+</div>
+<script>
+"use strict";
+const PID = 'imdigest';
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? '').replace(/[&<>"]/g,
+  c => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;' }[c]));
+
+const S = { items: [], total: 0, summary: {}, usage: null, poll: null, busy: false };
+
+/* 页面唯一的数据通道：插件自己的能力，没有专用后门 */
+async function call(fn, args) {
+  const r = await fetch(`/api/p/${PID}/call/${fn}`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(args || {}),
+  });
+  return await r.json().catch(() => ({ status: 'error', text: '返回不是 JSON' }));
+}
+
+function say(msg, bad) {
+  const f = $('#foot');
+  f.textContent = msg || '　';
+  f.className = bad ? 'bad' : '';
+}
+
+function paint() {
+  const s = S.summary || {};
+  const body = $('#digest');
+  body.classList.toggle('empty', !s.text);
+  body.textContent = s.text || '还没有汇总 —— 攒几条消息，点「现在更新」';
+
+  const u = (S.usage && S.usage.pids && S.usage.pids[PID]) || {};
+  const bits = [];
+  if (s.at) bits.push(`更新于 ${s.at}`);
+  bits.push(`今日 ${u.rounds || 0} 轮`);
+  if (typeof u.tokens === 'number') bits.push(`${u.tokens} tokens`);
+  else if (u.unknown) bits.push('tokens 未上报');
+  $('#when').textContent = bits.join(' · ');
+  $('#card').classList.toggle('bad', !!S.bad);
+
+  $('#cnt').textContent = S.total
+    ? `本地 ${S.total} 条 · 最近 ${S.items.length} 条`
+    : '还没有消息';
+  const box = $('#list');
+  if (!S.items.length) {
+    box.innerHTML = '<div class="empty">喂一条试试 —— 上面那个输入框</div>';
+    return;
+  }
+  // esc() 之后才拼进 innerHTML：模型/消息正文一律当文本，谁也不许造标签。
+  box.innerHTML = S.items.map(it =>
+    `<div class="row"><span class="who">${esc(it.who || '某人')}</span>` +
+    `<span class="txt">${esc(it.text)}</span>` +
+    `<span class="at">${esc(it.at)}</span></div>`
+  ).join('');
+}
+
+function show(res) {
+  const d = res.data || {};
+  if (d.items) S.items = d.items;
+  if (typeof d.total === 'number') S.total = d.total;
+  if (d.summary) S.summary = d.summary;
+  if (d.usage) S.usage = d.usage;
+  paint();
+}
+
+async function refresh() {
+  const r = await call('messages', { limit: 30 });
+  if (r.status === 'ok') show(r);
+  return r;
+}
+
+async function status() {
+  const r = await call('status', {});
+  if (r.status !== 'ok') { say('读不到状态：' + (r.text || ''), true); return; }
+  show(r);
+  const p = (r.data || {}).pending;
+  if (p && p.job) poll(p.job);            // 页面刷新了，但那一轮还在跑
+}
+
+function poll(job) {
+  if (S.poll) clearInterval(S.poll);
+  S.poll = setInterval(async () => {
+    const r = await call('finish', { job });
+    if (r.status !== 'ok') { stopPoll(); say(r.text || '取结果失败', true); return; }
+    const st = (r.data || {}).state;
+    if (st === 'running') return;
+    stopPoll();
+    if (st === 'ok') {
+      show(r);
+      await refresh();
+      say('汇总更新了');
+    } else {
+      // 失败**保留上一版**：正文不动，只说这次为什么。
+      S.bad = true;
+      const d = r.data || {};
+      if (d.summary) S.summary = d.summary;
+      paint();
+      say(r.text || '这次没更新', true);
+    }
+  }, 700);
+}
+
+function stopPoll() {
+  if (S.poll) { clearInterval(S.poll); S.poll = null; }
+  const b = $('#go');
+  S.busy = false; b.disabled = false; b.textContent = '现在更新';
+}
+
+async function update() {
+  if (S.busy) return;
+  S.busy = true;
+  const b = $('#go');
+  b.disabled = true; b.textContent = '…';
+  const r = await call('digest', { force: true });
+  if (r.status !== 'ok') {
+    stopPoll(); say(r.text || '失败', true); return;
+  }
+  const d = r.data || {};
+  if (d.state === 'queued') { say(`已交给模型（${d.new || 0} 条新消息）`); poll(d.job); }
+  else { stopPoll(); if (d.state === 'rejected') S.bad = true; paint(); say(r.text || ''); }
+}
+
+async function add() {
+  const box = $('#msg');
+  const text = box.value.trim();
+  if (!text) return;
+  const r = await call('ingest', { text });
+  if (r.status !== 'ok') { say(r.text || '没记上', true); return; }
+  box.value = '';
+  await refresh();
+  say(r.text || '');
+}
+
+$('#go').onclick = update;
+$('#add').onclick = add;
+$('#msg').addEventListener('keydown', e => { if (e.key === 'Enter') add(); });
+
+/* 邻居（右边那个助手）动了这里，才刷新 —— 只认 agent，否则自己的调用会把页面刷爆 */
+function watch() {
+  if (typeof aw === 'undefined' || !aw.on_event) return;
+  aw.on_event(ev => {
+    if (ev.pid !== PID) return;
+    if (ev.type === 'imdigest.updated' || ev.type === 'imdigest.changed') refresh();
+  });
+}
+
+(async function boot() {
+  watch();
+  await status();
+  await refresh();
+})();
+</script>
+</body>
+</html>

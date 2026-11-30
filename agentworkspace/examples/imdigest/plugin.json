@@ -1,0 +1,12 @@
+{
+  "id": "imdigest",
+  "title": "消息汇总",
+  "description": "把收到的消息攒起来，用宿主的 LLM 汇成一段话；只问新消息，滚动摘要",
+  "icon": "📥",
+  "ui": "ui/index.html",
+  "timeoutMs": 20000,
+  "llm": {
+    "daily_rounds": 50,
+    "timeout_s": 45
+  }
+}

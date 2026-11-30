@@ -158,7 +158,7 @@ ctx.llm.usage()                              # 今日轮数 / tokens（读不到
 
 让它「知道自己有」这件事也由宿主负责：`{{services}}` 按四态如实写进每个程序的自我认知
 （可用 / 未声明 / 不通 / 这个面没有），`self_whoami` 里还有一行状态可以问。
-细节与验收见 [`docs/llm.md`](docs/llm.md)，可直接抄的范式是 `workspace/plugins/imdigest/`（**运行时目录是 `workspace/plugins/`**，不是仓库根的 `plugins/`）。
+细节与验收见 [`docs/llm.md`](docs/llm.md)。可直接抄的范式**随包发**：`agentworkspace/examples/imdigest/`（`plugin.json` + `backend.py` + `ui/index.html`），复制到工作台的 `workspace/plugins/imdigest/` 就出现在侧栏里（**运行时插件目录是 `workspace/plugins/`**，不是仓库根的 `plugins/`）。
 
 ## 版本化（`[vcs]`）
 
@@ -243,6 +243,8 @@ python -m agentworkspace.winhost --probe   # 一眼看清：我在哪张桌子�
 - [`docs/vision.md`](docs/vision.md) —— 道 / 一 / 二 / 三 / 万物
 - [`docs/desktop-workspace-plan.md`](docs/desktop-workspace-plan.md) —— 方案与三层分界
 - [`docs/plugin-mechanism.md`](docs/plugin-mechanism.md) —— 程序三要素与契约五条
+- [`docs/self-model.md`](docs/self-model.md) —— 程序的自我：`agent.md` 与「我是谁」
+- [`docs/llm.md`](docs/llm.md) —— 宿主 LLM 服务：凭据在服务端、job 化、三态与配额
 - [`docs/agent-per-program.md`](docs/agent-per-program.md) —— 每个程序一个智能体
 - [`docs/dev-mode.md`](docs/dev-mode.md) —— 开发者模式的边界
 - [`docs/plugin-versioning.md`](docs/plugin-versioning.md) —— 程序的版本化与回退
