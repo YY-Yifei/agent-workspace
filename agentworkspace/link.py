@@ -20,17 +20,14 @@
 from __future__ import annotations
 
 import asyncio
-import concurrent.futures
-import json
-import queue
 import threading
 import time
 from pathlib import Path
 
 import aaas
-from aaas import FunctionDeclaration, FunctionResult, Part, Tool
+from aaas import Part
 
-from . import media, sessions
+from . import bridge, media, sessions
 from .settings import DEFAULT_URL as _DEFAULT_URL
 from .kernel import Runtime, doc_of, services_of
 
@@ -151,60 +148,9 @@ def _backoff(attempt: int) -> float:
     return float(min(RECONNECT_CAP, 2.0 ** (n - 1)))
 
 
-class _SerialExecutor:
-    """一条 daemon 线程 + 一条队列：把**同步**执行体挪出事件循环，且保持串行。
-
-    为什么必须挪出去：aaas 的 ``Tool.invoke`` 就在事件循环线程里直接调执行体
-    （``aaas/function.py:270``）。一个跑 30 秒的 shell 冻住的不是一次调用，是
-    **整条链路** —— 心跳发不出去（websockets ``ping_interval=20``）、取消帧
-    收不到、连 aaas 自己的 ``wait_for(deadline*0.9)`` 也永远等不到超时点
-    （超时得靠循环转起来才触发）。症状是「模型调了工具之后，那个程序彻底不说话」。
-
-    为什么不用 ``asyncio.to_thread``：它用循环的默认执行器，那些线程是**非 daemon**
-    的，解释器退出时会 join 它们 —— 一个卡住的 30 秒 shell 会把「关窗口」也拖住
-    30 秒。今天执行体跑在 daemon 线程上，退出是立刻的，这个性质不能丢。
-
-    为什么不是多线程池：插件从来是串行执行的（一次 dispatch 做完才轮到下一次），
-    并发会改变它们的语义（读-改-写）。一个程序一条队列，顺序与今天逐字节一致。
-    """
-
-    def __init__(self, name: str) -> None:
-        self._q: queue.Queue = queue.Queue()
-        self._closed = False
-        self._thread = threading.Thread(target=self._run, name=name, daemon=True)
-        self._thread.start()
-
-    def _run(self) -> None:
-        while True:
-            item = self._q.get()
-            if item is None:                  # 收工信号
-                return
-            fut, fn = item
-            if not fut.set_running_or_notify_cancel():
-                continue                      # 还没开跑就被取消：那就别跑
-            try:
-                value = fn()
-            except BaseException as exc:      # noqa: BLE001 - 异常必须落到 Future 上
-                try:
-                    fut.set_exception(exc)
-                except Exception:             # 等待者已经走开
-                    pass
-            else:
-                try:
-                    fut.set_result(value)
-                except Exception:             # 同上：等待者已经走开，结果无人要
-                    pass
-
-    def submit(self, fn):
-        if self._closed:
-            raise RuntimeError("执行器已关闭")
-        fut: concurrent.futures.Future = concurrent.futures.Future()
-        self._q.put((fut, fn))
-        return fut
-
-    def shutdown(self) -> None:
-        self._closed = True
-        self._q.put(None)
+# 实现搬到 ``bridge.SerialExecutor`` —— 与宿主 LLM 的工具面共用一份。
+# 名字留着：门与外部代码按这个名字调它，改名不是重构的一部分。
+_SerialExecutor = bridge.SerialExecutor
 
 
 class Link:
@@ -554,53 +500,27 @@ class Link:
     def _sig(self) -> tuple:
         """这个程序的能力面指纹。变了才需要重声明。
 
-        必须包含**声明相关的一切**：只看 wire 名字的话，改了 description、
-        参数 schema 或 timeout（改函数签名就会变）时指纹不动 —— 模型会一直看到
-        旧声明，而界面显示「已是最新」。
+        口径在 ``bridge.signature``（与 LLM 会话同一份）：必须包含声明相关的一切
+        —— 只看 wire 名字的话，改了 description、参数 schema 或 timeout 时指纹
+        不动，模型会一直看到旧声明，而界面显示「已是最新」。
         """
-        rows = []
-        for wire, cap in sorted(self.rt.capabilities_of(self.pid).items()):
-            rows.append((wire, cap.description or "",
-                         json.dumps(cap.parameters, sort_keys=True,
-                                    ensure_ascii=False, default=str),
-                         getattr(cap, "timeout_ms", None)))
-        return tuple(rows)
-
+        return bridge.signature(self.rt.capabilities_of(self.pid))
     def _tools(self) -> list[Tool]:
-        tools: list[Tool] = []
-        for cap in self.rt.capabilities_of(self.pid).values():
-            tools.append(Tool(
-                declaration=FunctionDeclaration(
-                    name=cap.wire,
-                    description=cap.description,
-                    parameters=cap.parameters,
-                    timeout_ms=cap.timeout_ms,
-                    metadata={"plugin": cap.pid, "fn": cap.fn},
-                ),
-                fn=self._handler(cap.pid, cap.fn),
-            ))
-        return tools
-
+        """能力面 → 协议工具。翻译在 ``bridge.tool_list``，这里只交出执行体。"""
+        return bridge.tool_list(self.rt.capabilities_of(self.pid), self._handler)
     def _handler(self, pid: str, fn: str):
         """一个能力的执行体：**只做一次转发**，落进内核的唯一入口。
 
-        ``run`` 是协程，dispatch 仍然是同步的 —— 这一层是**边界**：
-        同步执行体在这个循环线程里跑，就会把心跳、取消、deadline 一起冻住
-        （见 ``_SerialExecutor`` 的说明）。所以这里只做两件事：
-        把 dispatch 交给那条串行队列，再把结果翻回协议要的形状。
-        """
-        async def run(**kwargs):
-            loop = asyncio.get_running_loop()
-            # caller=self.pid：这道手可能属于别人（开发者模式借来的），
-            # 但动手的是这个程序 —— 内核要能分清这两件事。
-            fut = self._exec.submit(
-                lambda: self.rt.dispatch(pid, fn, kwargs, source="agent", caller=self.pid))
-            res = await asyncio.wrap_future(fut, loop=loop)
-            return FunctionResult(status=res.status,
-                                  parts=self._out_parts(res.text, res.images),
-                                  reason=res.reason)
-        return run
+        ``run`` 是协程，dispatch 仍然是同步的 —— 这一层是**边界**：同步执行体在
+        这个循环线程里跑，就会把心跳、取消、deadline 一起冻住（见
+        ``bridge.SerialExecutor`` 的说明）。
 
+        ``caller=self.pid``：这道手可能属于别人（开发者模式借来的），
+        但动手的是这个程序 —— 内核要能分清这两件事。
+        """
+        return bridge.make_handler(
+            self.rt, self.pid, pid, self._exec,
+            lambda: bridge.Vision.of(self._caller), source="agent")(fn)
     async def _declare(self) -> bool:
         """声明一次能力面。返回是否成功（成功才配叫 ready）。"""
         caller = self._caller
@@ -707,53 +627,23 @@ class Link:
     def _out_parts(self, text: str, images) -> tuple:
         """工具结果 → 协议 parts。**图要过和 send() 一样的两道闸。**
 
-        为什么不能直接 ``Part.image``：服务端对坏图回 ``-32602`` 是**轮级**
-        失败 —— 一张截图能把整轮连同这句话一起弄死。所以先问「这条连接收不收图」
-        （:meth:`_no_vision_reason`），再问「这张图合不合规」（``media.prepare``）。
-
-        被闸下来时把原因写进**文字**：工具结果没有「这一轮」可死，
-        但 agent 必须知道图没到它眼前 —— 否则它会对着一张自己没看见的图下判断。
+        口径在 ``bridge.Vision.parts``：被闸下来时原因写进文字，不静默丢图。
         """
-        parts: list = [Part.t(text or "")]
-        if not images:
-            return tuple(parts)
-        why = self._no_vision_reason()
-        pics: list[media.Image] = []
-        if not why:
-            pics, why = media.prepare(images, max_bytes=self._max_file_bytes())
-        if why:
-            parts[0] = Part.t(f"{text or ''}\n\n（图没能发给你：{why}）")
-        else:
-            parts.extend(Part.image(im.raw, im.mime, im.name) for im in pics)
-        return tuple(parts)
-
+        return bridge.Vision.of(self._caller).parts(text, images)
     def _no_vision_reason(self) -> str:
         """这条连接能不能收图；不能就返回一句人话（空串 = 能）。
 
-        为什么要在这里拦而不是等 SDK：``Caller.send`` 确实会预检并抛 -32009，
-        但那是一条**异常**，落在协程里 —— 用户看到的会是「这一轮失败了」，
-        而真相是「这张图从来没发出去过」。两句话的区别是：后者能让人换个做法。
+        为什么在本地拦而不是等 SDK 抛 -32009：那是一条异常，落在协程里 ——
+        用户看到「这一轮失败了」，而真相是「这张图从来没发出去过」。
         """
-        cr = getattr(self._caller, "connect_result", None)
-        if cr is None:
-            return "还没连上 aaas-service，图没发出去"
-        if not cr.has("part.file"):
-            return ("这条连接不收图（aaas-service 没有协商 part.file）—— 图没有发出去。"
-                    "把图里的内容用文字说一遍，或者换一个能看图的模型再试")
-        return ""
-
+        v = bridge.Vision.of(self._caller)
+        return "" if v.ok else v.why
     def _max_file_bytes(self) -> int:
-        """这张连接自报的单张图上床。``0`` 是「不收图」的那种读数（见 aaas
-        ``build_server``：未宣告 ``part.file`` 时它把 maxFileBytes 报成 0）——
-        这里退回兜底值，真正能不能发由 :meth:`_no_vision_reason` 判。
-        """
-        cr = getattr(self._caller, "connect_result", None)
-        try:
-            n = int((getattr(cr, "limits", None) or {}).get("maxFileBytes") or 0)
-        except (TypeError, ValueError):
-            n = 0
-        return n if n > 0 else media.DEFAULT_MAX_FILE_BYTES
+        """这张连接自报的单张图上床；``0``（不收图）时退回兜底值。
 
+        能不能发由 ``_no_vision_reason`` 判，这里只给一个数。
+        """
+        return bridge.Vision.of(self._caller).max_bytes
     def _turn_done(self, fut) -> None:
         """run_coroutine_threadsafe 回来的 Future：异常要落地成一条 turn.failed。"""
         try:
