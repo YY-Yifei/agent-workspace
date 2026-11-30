@@ -317,6 +317,9 @@ def gui(ws: Path, port: int, open_browser: bool, browser: bool = False,
     finally:
         if rt_host := getattr(App, "native", None):
             rt_host.shutdown()                 # 收尸：不留孤儿原生窗口
+        # LLM 服务先收：叫醒还等在 job 上的调用方，再停它那条循环。
+        # 顺序反过来，那些调用方会永远等在一个已经停掉的循环上（不报错，只是没回音）。
+        rt.llm.stop()
         hub.stop()
         httpd.shutdown()
     return code

@@ -32,7 +32,7 @@ from aaas import FunctionDeclaration, FunctionResult, Part, Tool
 
 from . import media, sessions
 from .settings import DEFAULT_URL as _DEFAULT_URL
-from .kernel import Runtime
+from .kernel import Runtime, doc_of, services_of
 
 
 def _image_parts(images) -> tuple:
@@ -73,6 +73,10 @@ FALLBACK_DEV = """你是「{{title}}」这个程序里的 agent，**开发者模
 
 {{tools}}
 
+宿主服务（不是能力，是本来就在那儿的东西）：
+
+{{services}}
+
 开发者模式是人亲手给你打开的：你现在可以读写工作台里的文件，也可以改你自己
 （{{dir}}）。改代码走 dev_plugin_write（提交整份文件、不是补丁；别碰 data/）。
 改你自己的规矩用 self_rules_write —— 那一条不需要开发者模式。
@@ -90,6 +94,10 @@ FALLBACK_PLUGIN = """你是「{{title}}」这个程序里的 agent（pid {{pid}}
 你只有下面这些能力：
 
 {{tools}}
+
+宿主服务（不是能力，是本来就在那儿的东西）：
+
+{{services}}
 
 说话要短、要具体。能力清单里没有的事，说做不了，并说清谁做得了。拿不准就调
 self_whoami。
@@ -462,20 +470,86 @@ class Link:
         # 必须先知道自己能改、能改到哪儿、改坏了会怎样。
         tpl = (_read(self.root / "prompts" / ("plugin-dev.md" if dev else "plugin.md"))
                or (FALLBACK_DEV if dev else FALLBACK_PLUGIN))
+        services = self._services_section()
         text = (tpl.replace("{{title}}", title)
                    .replace("{{pid}}", self.pid)
                    .replace("{{description}}", meta.get("description", "") if meta else "")
                    .replace("{{dir}}", f"workspace/plugins/{self.pid}")
-                   .replace("{{tools}}", tools))
+                   .replace("{{tools}}", tools)
+                   .replace("{{services}}", services))
+        if "{{services}}" not in tpl:
+            # **老工作台的那份 plugin.md 里没有这个占位符。**
+            # ``workspace/`` 是用户数据、升级不覆盖它 —— 所以只能在这里补。
+            # 不补的话，「让程序看见宿主服务」这条在**已经存在的**工作台上
+            # 静默失效：一个字节都没变，谁也不会收到错误。而那正是它要解决的问题。
+            # 判据：新东西不能只在全新安装里才生效。
+            text += ("\n\n# 宿主服务（不是能力，是本来就在那儿的东西）\n\n"
+                     + services)
         # 程序自带的**自我规矩**：造它的时候写初版，之后它自己用 self_rules_write 演化。
         # 放在平台模板之后，并且带一个小标题：一是让模型知道这段是「我自己的」，
         # 二是说清它不能推翻上面 —— 追加的文本没有这个位置标记，就会读成「新的指令」。
         own = _read(self.root / "plugins" / self.pid / "agent.md")
         if not own:
             return text
-        return (f"{text}\n\n# 你自己的规矩（agent.md）\n\n"
-                f"这一节是你自己写的，也会随你改而变；它管的是你自己的业务，\n"
-                f"**不能**推翻上面的规矩。\n\n{own}")
+        from .toolbox import MAX_RULES
+
+        head = ("\n\n# 你自己的规矩（agent.md）\n\n"
+                "这一节是你自己写的，也会随你改而变；它管的是你自己的业务，\n"
+                "**不能**推翻上面的规矩。\n\n")
+        # 预算：**先给 agent.md 留位置，再压模板**。
+        # 截断发生在整份指令的尾巴上（clip_instructions），而 agent.md 恰好在最尾巴
+        # —— 不预留的话，往模板里加任何一段（比如这次加的 {{services}}）都会先把它
+        # 吃掉，而且只发一条 prompt.clipped，没有任何一条门会红。
+        # 判据：平台自己的话可以短，程序自己的自我不能被别人的新功能挤掉。
+        own_fit = own if len(own) <= MAX_RULES else (
+            own[:MAX_RULES] + "\n[agent.md 超过上限，已截断]")
+        room = max(0, MAX_INSTRUCTIONS - len(head) - len(own_fit))
+        if len(text) > room:
+            text = text[:room]
+        return f"{text}{head}{own_fit}"
+
+    def _services_section(self) -> str:
+        """这个程序此刻**真拿得到**的宿主服务 —— 按真相写，不按愿望写。
+
+        为什么要写进自我认知，而不是只写进文档：``{{tools}}`` 只列能力（capabilities），
+        服务**不在其中**。不写这一段，那个 agent 在指令里一个字都看不到 LLM，
+        于是它会用手上的工具去凑 —— 能力明明在，它绕着走。
+
+        四态（照抄 ``selftools.whoami`` 的纪律：改不了就写「现在改不了」）：
+
+            * 可用        —— 说清怎么调、别怎么调
+            * 未声明      —— 「能调，但现在会被拒」，并写出在哪补
+            * 不通        —— 「现在不通，别重试」
+            * 这个面没有   —— **一个字都不写**（本函数只服务后端面）
+
+        给一条不存在的路，模型会去试 —— 然后用三次失败烧掉一整轮。
+        """
+        rows: list[str] = []
+        for name in sorted(services_of("backend")):
+            doc = doc_of(name)
+            if not doc:
+                continue
+            note = self._service_note(name)
+            if note is None:          # 这个程序此刻根本看不到它：别提
+                continue
+            rows.append(f"- `{name}`：{doc}{note}")
+        return "\n".join(rows) or "（这个程序没有额外的宿主服务）"
+
+    def _service_note(self, name: str) -> str | None:
+        """一条服务的真实状态后缀；``None`` = 这个程序拿不到它，别写。"""
+        if name != "llm":
+            return ""
+        svc = getattr(self.rt, "llm", None)
+        if svc is None:               # 理论上不可达：Runtime 一定建了它
+            return None
+        st = svc.status(self.pid)
+        if not st.get("declared"):
+            return ('\n  **现在会被拒**：这个程序的 plugin.json 里没有 llm 段 —— '
+                    '加 `"llm": {"daily_rounds": 50}` 才有额度。')
+        if st.get("conn") == "down":
+            return (f'\n  **现在不通**（{st.get("error") or "连接断了"}）—— '
+                    '调用会立刻被拒，别重试，等它起来。')
+        return ""
 
     def _sig(self) -> tuple:
         """这个程序的能力面指纹。变了才需要重声明。

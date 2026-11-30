@@ -290,7 +290,8 @@ def search(pattern: str, path: str = ".", limit: int = 30, regex: bool = False,
 
 # ------------------------------------------------------------------ 写
 
-RESERVED = ("dev.json", "config.json")   # 归人的东西：开关与宿主配置
+# 归人的东西：开关、宿主配置，以及宿主的用量账本（一个程序能改账本 = 额度是假的）。
+RESERVED = ("dev.json", "config.json", "llm-usage.json")
 
 
 def _write_target(path: str) -> Path:

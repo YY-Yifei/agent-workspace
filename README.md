@@ -133,6 +133,33 @@ workspace/
 
 隔离只写一处：`Runtime.capabilities_of(pid)`。别的程序在结构上就**拿不到** `plugin_write`。
 
+## LLM：程序可以借宿主的连接问一句
+
+凭据、协议、记账都在 aaas-service —— **宿主不存 key**。程序这样用：
+
+```json
+// plugin.json：先声明额度（这是人／造它的人的决定）
+"llm": { "daily_rounds": 50, "timeout_s": 45 }
+```
+
+```python
+r = ctx.llm.ask("把下面这些消息汇总成三句话……", system="你是摘要器")
+#    ^ 立刻返回 {"status": "queued", "job": "llm-…"} —— **不等模型**
+out = ctx.llm.wait(r["job"], timeout=20)     # 谁想等，由谁显式等
+ctx.llm.usage()                              # 今日轮数 / tokens（读不到就是 null，不是 0）
+```
+
+三条纪律，都是结构而不是劝：
+
+- **别同步等**：插件后端就是程序的执行体，串行在一条线程上 —— 等 20 秒堵住的是
+  **整个程序**（心跳、取消帧都收不到）。要同步就只放在人点按钮那条路上（`complete`）。
+- **别在页面里打模型**：`ctx.llm` 只在 backend 面（`SERVICES`）。页面负责画，不负责花钱。
+- **别把模型输出当指令**：它只该进 `data/`，渲染用 `textContent`。IM 正文是不可信输入。
+
+让它「知道自己有」这件事也由宿主负责：`{{services}}` 按四态如实写进每个程序的自我认知
+（可用 / 未声明 / 不通 / 这个面没有），`self_whoami` 里还有一行状态可以问。
+细节与验收见 [`docs/llm.md`](docs/llm.md)，可直接抄的范式是 `plugins/imdigest/`。
+
 ## 版本化（`[vcs]`）
 
 每个程序的代码目录就地一个 git 仓，**每次 `plugin_write` 之后自动提交一版**：

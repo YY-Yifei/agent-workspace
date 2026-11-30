@@ -72,6 +72,34 @@ def _title(me: str) -> str:
         return me
 
 
+def _llm_state(rt, me: str) -> dict:
+    """这个程序手上的 LLM 服务是什么状态（有/可用/未声明/不通）。"""
+    svc = getattr(rt, "llm", None)
+    if svc is None:                            # 理论上不可达：Runtime 一定建了它
+        return {"declared": False, "conn": "unknown", "error": "宿主没有装配 LLM 服务"}
+    return svc.status(me)
+
+
+def _llm_line(rt, me: str) -> str:
+    """``whoami`` 里那一行 —— 让「我能不能用 LLM」是一条**问得到的事实**。
+
+    为什么不像能力那样列进清单：LLM 不是一个能力（见 kernel.SERVICES 那条注释），
+    它没有 wire 名、不进 dispatch。但「不知道自己有」与「不知道该怎么用」是
+    两件不同的坏法：前者让人绕着走，后者让人试错三遍。这一行各挡一半。
+    """
+    st = _llm_state(rt, me)
+    if not st.get("declared"):
+        return ('LLM：**现在用不了** —— plugin.json 里没有 `llm` 段。要这条能力，'
+                '就在 manifest 里加 `"llm": {"daily_rounds": 50}`（这是人／造它的人的决定）。')
+    if st.get("conn") == "down":
+        return (f'LLM：**现在不通**（{st.get("error") or "连接断了"}）—— 调用会被立刻拒，'
+                '别重试，等 aaas-service 起来。')
+    today = st.get("today") or {}
+    return (f'LLM：可以用（今日已用 {today.get("rounds", 0)} 轮）。'
+            '`r = ctx.llm.ask(prompt, system=…)` 拿到 job，再 `ctx.llm.wait(r["job"])` 取结果。'
+            '**别同步等** —— 会堵住整个程序；也别在页面里打模型。')
+
+
 # ---------------------------------------------------------------- 三件
 
 def whoami() -> dict:
@@ -101,9 +129,12 @@ def whoami() -> dict:
         "用户想让你做那件事，让他去小助理那边说一句。",
         "",
         f"你自己的能力（{len(own)} 项）：" + ("、".join(f"`{w}`" for w in own) or "（还没有）"),
+        "",
+        _llm_line(rt, me),
     ]
     return {"text": "\n".join(lines), "pid": me, "dev": dev,
-            "rules": len(text), "rules_max": MAX_RULES, "capabilities": own}
+            "rules": len(text), "rules_max": MAX_RULES, "capabilities": own,
+            "llm": _llm_state(rt, me)}
 
 
 def rules() -> dict:

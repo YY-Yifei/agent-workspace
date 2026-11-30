@@ -334,13 +334,58 @@ SERVICES: dict[str, tuple[str, ...]] = {
     "dir":        ("backend", "web", "native"),   # 我自己的目录
     "on_event":   ("backend", "web", "native"),   # 订阅事件流
     "log":        ("backend",),                   # 留一句话（网页/原生用自己的终端）
+    # 问宿主一句话（job 化：ask 立刻返回，wait 才等）。**只有后端面** ——
+    # 页面负责画，不负责花钱；而且 iframe 发起的调用算谁的额度，说不清。
+    "llm":        ("backend",),
 }
 FACES = ("backend", "web", "native")
+
+# **声明**：名字 → 它是什么、怎么用、什么时候不能用。
+#
+# 与 ``SERVICES`` 并列而不是合成一张表，因为它们回答两个问题：
+# ``SERVICES`` 是**权限**（谁拿得到），这里是**说明书**（拿得到之后怎么用）。
+# 键集合必须相等 —— selftest 双向比对。缺一边会长出两种东西：
+# 有权限没声明 = 一个藏起来的能力（插件只能靠猜）；有声明没权限 = 一句骗人的
+# 文档（模型会去试，然后用三次失败烧掉一整轮）。
+#
+# 这些文字会进 ``{{services}}``，也就是每个程序**每一轮**的自我认知。所以写的是
+# 能照着做的话：一句是什么 + 一行最小示例 + 一句什么时候别用。写长了是别人的成本。
+SERVICE_DOC: dict[str, str] = {
+    "get": "读你自己 store 里的一个键：`ctx.get(\"k\", 默认值)`。"
+           "数据在 `plugins/<pid>/data/store.json`，重启还在。",
+    "set": "写你自己 store 的一个键：`ctx.set(\"k\", 值)`。只能写自己的。",
+    "emit": "喊一声：`ctx.emit(\"myapp.changed\", {\"n\": 1})`，页面用 "
+            "`aw.on_event` 收。别造每秒几十条的那种（总线只有 1000 格，满了丢最老的）。",
+    "call": "调一个能力（自己或别人）：`ctx.call(\"pid\", \"fn\", {...})`。"
+            "走同一个 dispatch：会校验、会审计、环形调用会被挡住。",
+    "theme": "现在该画深还是浅：`ctx.theme()` → `\"dark\"`/`\"light\"`。"
+             "直接用，别自己解析 auto（那是第二份判据，必然漂）。",
+    "theme_pref": "人点的那一档（auto/dark/light）。**别拿它去画** —— 画要用 `theme()`。",
+    "on_theme": "外观变了叫一声：`ctx.on_theme(cb)`，返回取消函数。",
+    "state": "整份工作台状态（与 `/api/state` 同一份）。只读。",
+    # 这里**不提** dev_plugin_write：没开开发者模式的程序，那条路不存在 ——
+    # 提它就是在说一条不存在的路（[10] 那条门正是靠这个抓住的）。
+    "dir": "你自己的目录（`data/` 在它下面）。**只读** —— 改代码不走这条路，"
+           "那是开发者模式的事（人没打开就改不了）。",
+    "on_event": "订阅事件流：`ctx.on_event(cb, kinds=(\"x.changed\",))`。"
+                "回调在宿主起的线程里跑，**不走 dispatch** —— 在里面调 `ctx.llm.ask` 是安全的。",
+    "log": "往事件流留一句人话：`ctx.log(\"做了什么\")`。",
+    "llm": "问一次模型（宿主代理出去；凭据与记账都在 aaas-service）。"
+           "`r = ctx.llm.ask(\"……\", system=\"你是摘要器\")` 立刻拿到 job，"
+           "再 `ctx.llm.wait(r[\"job\"], timeout=20)` 取结果。"
+           "**别同步等**（会堵住整个程序）；**别在页面里打模型**（页面不花钱）。"
+           "要先在 plugin.json 声明 `\"llm\": {\"daily_rounds\": 50}`。",
+}
 
 
 def services_of(face: str) -> set[str]:
     """这个面**必须**有的名字。从表派生，不另存一份。"""
     return {name for name, faces in SERVICES.items() if face in faces}
+
+
+def doc_of(name: str) -> str:
+    """一个服务的自我说明。没写就是空串 —— 但 selftest 会拦下这种遗漏。"""
+    return SERVICE_DOC.get(name, "")
 
 
 class Context:
@@ -465,6 +510,22 @@ class Context:
         """往事件流里留一句话（人看得见，别的订阅者也能收到）。"""
         self._rt.publish("plugin.log", pid=self._pid, source="plugin",
                          data={"msg": str(msg)})
+
+    # -- 宿主 LLM 服务：借宿主的连接问一句话 ------------------------------
+    @property
+    def llm(self):
+        """问模型：``ctx.llm.ask(prompt, system=…)`` → job，再 ``ctx.llm.wait(job)``。
+
+        它**不是**一次 ``dispatch``：没有那个「程序」，所以环检测、调用栈都无从谈起。
+        所以它是**服务**，归属按 pid 记、额度也按 pid 记。凭据在 aaas-service，
+        插件拿不到 url / token —— 那等于把配额、审计与归属一起交出去。
+
+        为什么 ``ask`` 不直接给答案：插件后端就是程序的执行体，串行在一条线程上。
+        在这里等 20 秒堵住的不是一次调用，是**整个程序**（心跳、取消帧都收不到）。
+        """
+        from .llm import Face
+
+        return Face(self._rt, self._pid)
 
 
 class Plugin:
@@ -624,6 +685,13 @@ class Runtime:
         # 整套换掉，而旧回调闭包攥着旧 runtime —— 不注销就是收事件、占内存、
         # 却再也影响不到界面的幽灵程序。
         self._plugin_subs: dict[str, list] = {}
+        # 宿主 LLM 服务：**一个进程一份**（每个 pid 一条连接）。它不进 dispatch、
+        # 不进 capabilities —— 那是「另一件东西」的位置（理由见 llm.py 开头）。
+        # 配置与 Hub 同源：settings.hub_cfg 是 config.json 的唯一翻译点。
+        from . import settings as _settings
+        from .llm import Service as _LlmService
+
+        self.llm = _LlmService(self, self.root, _settings.hub_cfg(self.root))
 
     # -- 事件 ---------------------------------------------------------
     def subscribe(self) -> queue.Queue:

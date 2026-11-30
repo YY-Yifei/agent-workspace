@@ -171,6 +171,16 @@ class Handler(BaseHTTPRequestHandler):
             # 给原生窗口与插件页面用的一问一答（网页那两个值就在 /aw.js 里）。
             return self._json({"pref": rt.theme_pref(), "resolved": rt.theme_now()})
 
+        if path == "/api/llm/usage":
+            # **只读**：今天花了多少。给设置面板与程序页面看，不给它们花钱。
+            #
+            # 这里**没有** ask / wait / cancel 三条路由，是设计而不是没做完：
+            # LLM 在 ``SERVICES`` 里只占 backend 面 —— 页面负责画，不负责花钱；
+            # 而且 iframe 发起的调用算谁的额度，本来就说不清。程序要问模型，
+            # 走它自己的能力（后端面），那条路有归属、有配额、有审计。
+            q = parse_qs(urlsplit(self.path).query)
+            pid = (q.get("pid") or [""])[0] or None
+            return self._json(rt.llm.usage(pid))
         if path == "/api/state":
             # 门只做搬运，**不重新发明** state 的形状：内核多一个字段（比如 devtools），
             # 界面就该收到它。这里曾经逐项挑着搬，于是新增字段静默消失。

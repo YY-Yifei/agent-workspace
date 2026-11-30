@@ -4456,6 +4456,278 @@ def _run() -> int:
           and all(("plugins" in p.parts) or (".backup" in p.parts) for p in _left),
           str(_left))
 
+    print("[59] 宿主 LLM 服务：程序借宿主的连接问一句话")
+    import aaas as _aaas
+    from . import llm as _Llm
+
+    aaas = _aaas          # 替身 Caller 要构造真的 ConnectResult / Turn
+    check("llm.MAX_INSTRUCTIONS 与 link 的协议上限是同一条事实（防漂）",
+          _Llm.MAX_INSTRUCTIONS == MAX_INSTRUCTIONS,
+          f"{_Llm.MAX_INSTRUCTIONS} vs {MAX_INSTRUCTIONS}")
+    check("SERVICE_DOC 与 SERVICES 的键集合**双向**相等"
+          "（没有藏起来的能力，也没有骗人的文档）",
+          set(kernel.SERVICE_DOC) == set(kernel.SERVICES),
+          str(set(kernel.SERVICE_DOC) ^ set(kernel.SERVICES)))
+    check("每条服务都有一句能照着做的说明（≥ 20 字）",
+          all(len(v) >= 20 for v in kernel.SERVICE_DOC.values()),
+          str([k for k, v in kernel.SERVICE_DOC.items() if len(v) < 20]))
+    check("llm 只在后端面（页面负责画，不负责花钱）",
+          "llm" in kernel.services_of("backend")
+          and not ({"llm"} & (kernel.services_of("web") | kernel.services_of("native"))),
+          str(sorted(kernel.services_of("web"))))
+
+    # ---- 两个测试程序：一个正常额度，一个只给 1 轮（测配额）-------------
+    def _mkplug(pid: str, llm_cfg: dict) -> Path:
+        d = WS / "plugins" / pid
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "plugin.json").write_text(json.dumps(
+            {"title": pid, "llm": llm_cfg}, ensure_ascii=False), encoding="utf-8")
+        (d / "backend.py").write_text(
+            "def ping() -> str:\n    return 'pong'\n", encoding="utf-8")
+        return d
+
+    _mkplug("llmtest", {"daily_rounds": 20, "timeout_s": 5})
+    _mkplug("llmquota", {"daily_rounds": 1, "timeout_s": 5})
+    rt.scan()
+
+    # ---- 替身 Caller：一个字节都不发，只记录「我们发了什么」------------
+    class _FakeCaller:
+        """假 Caller。**门验的是我们发了什么，不是模型答得好不好。**"""
+
+        instances: list = []
+        script: list = []
+        features: tuple = ("instructions.turn",)
+        history_mode = "stateless"
+
+        def __init__(self, url, token=None, **_kw):
+            self.url = url
+            self.sent: list = []
+            self.turns: list = []
+            self.declared = None
+            self.cancelled: list = []
+            self.closed = False
+            self.connect_result = aaas.ConnectResult({
+                "sessionId": "s-1",
+                "idBase": {"turn": 0, "message": 0, "call": 0},
+                "features": list(type(self).features),
+                "historyMode": type(self).history_mode,
+                "limits": {},
+            })
+            type(self).instances.append(self)
+
+        async def connect(self):
+            return self.connect_result
+
+        async def declare(self, definition, tools=()):
+            self.declared = definition
+            return ("rev-1", ())
+
+        async def send(self, message, *, instructions=None, history=None,
+                       metadata=None):
+            self.sent.append({"message": message, "instructions": instructions,
+                              "history": history})
+            act = (type(self).script.pop(0) if type(self).script
+                   else ("ok", "答好了", (10, 5)))
+            tid = f"t{len(self.sent)}"
+            if act[0] == "raise":
+                raise act[1]
+            turn = aaas.Turn(tid)
+            self.turns.append(turn)
+            if act[0] == "hang":
+                return turn                      # 永不喂终态：测超时
+            text, tin, tout = act[1], act[2][0], act[2][1]
+            turn._feed(aaas.Event(turn_id=tid, seq=1, kind="message.completed",
+                                  message_id="m1", parts=(aaas.Part.t(text),)))
+            turn._feed(aaas.Event(
+                turn_id=tid, seq=2, kind="turn.completed",
+                status=act[3] if len(act) > 3 else "completed",
+                finish_reason="stop",
+                usage=aaas.Usage(elapsed_ms=5, input_tokens=tin,
+                                 output_tokens=tout)))
+            return turn
+
+        async def cancel(self, turn_id, reason=None):
+            self.cancelled.append(turn_id)
+            # 真服务端收到 cancelTurn 会补一条 turn.completed(cancelled)；
+            # 替身照做 —— 不然「取消」在测试里永远看不见终态（§3.4 语义 3）。
+            for turn in self.turns:
+                if turn.turn_id == turn_id and not turn.done:
+                    turn._feed(aaas.Event(
+                        turn_id=turn_id, seq=turn.seq + 1,
+                        kind="turn.completed", status="cancelled",
+                        finish_reason="stop", usage=aaas.Usage(elapsed_ms=1)))
+
+        async def close(self):
+            self.closed = True
+            # 真 Caller 关连接时会给每个在飞的轮补一条断连终态（Turn._fail）；
+            # 替身照做 —— 否则 `hang` 住的那几轮永远不结束，退出时看起来像泄漏。
+            for turn in self.turns:
+                if not turn.done:
+                    turn._feed(aaas.Event(
+                        turn_id=turn.turn_id, seq=turn.seq + 1,
+                        kind="turn.completed", status="cancelled",
+                        finish_reason="stop", usage=aaas.Usage(elapsed_ms=1)))
+
+    class _NoIns(_FakeCaller):
+        instances: list = []
+        script: list = []
+        features: tuple = ()                  # 服务端没协商 instructions.turn
+
+    class _Down(_FakeCaller):
+        instances: list = []
+        script: list = []
+
+        async def connect(self):
+            raise OSError("connection refused")
+
+    _old_cls = _Llm.CALLER_CLASS
+    _Llm.CALLER_CLASS = _FakeCaller
+    try:
+        # ① ask 立刻返回（job 化：不堵住执行体那条串行线程）
+        _t0 = time.time()
+        _r = rt.llm.ask("llmtest", "第一条", system="你是摘要器", tag="t1")
+        _dt = time.time() - _t0
+        check("ask 立刻返回 queued（不等模型）",
+              _r.get("status") == "queued" and _dt < 1.0, f"{str(_r)[:80]} {_dt:.2f}s")
+        _o = rt.llm.wait("llmtest", _r.get("job"), 10)
+        check("wait 才拿终态，且正文就是模型那句",
+              _o.get("status") == "ok" and _o.get("text") == "答好了", str(_o)[:120])
+        _c = rt.llm._chans["llmtest"].caller
+        check("system 进了 params.instructions（协商过 instructions.turn）",
+              _c.sent[0]["instructions"] == "你是摘要器", str(_c.sent[0])[:120])
+        check("空工具面（结构上不可能递归调自己）",
+              _c.declared is not None and _c.declared.functions == (),
+              str(getattr(_c.declared, "functions", None)))
+        check("tokens 记的是服务端报的那个数（不估算）",
+              _o["tokens"] == {"in": 10, "out": 5}, str(_o.get("tokens")))
+
+        # ② 每一轮都显式 history=[] —— 这条专抓 caller.py:503-508 那个静默累积
+        _r2 = rt.llm.ask("llmtest", "第二条")
+        rt.llm.wait("llmtest", _r2.get("job"), 10)
+        check("**每一次**都显式 history=[]（stateless 下 SDK 会自动攒历史，不报错）",
+              len(_c.sent) == 2 and _c.sent[0]["history"] == []
+              and _c.sent[1]["history"] == [],
+              str([x["history"] for x in _c.sent]))
+
+        # ③ 没协商 instructions.turn：折进正文，并且**如实说**
+        _Llm.CALLER_CLASS = _NoIns
+        rt.llm._chans.pop("llmtest", None)
+        _r3 = rt.llm.ask("llmtest", "第三条", system="规则A")
+        _o3 = rt.llm.wait("llmtest", _r3.get("job"), 10)
+        _c3 = rt.llm._chans["llmtest"].caller
+        check("没协商时 system 折进正文，不当成 params.instructions 硬发",
+              _c3.sent[0]["instructions"] is None and "规则A" in _c3.sent[0]["message"],
+              str(_c3.sent[0])[:120])
+        check("折进正文这件事在回执里说清了（不假装 system 生效）",
+              "instructions.turn" in (_o3.get("note") or ""), str(_o3.get("note")))
+
+        # ④ 配额：daily_rounds=1 → 第 2 次 rejected，且**没发请求**
+        _Llm.CALLER_CLASS = _FakeCaller
+        rt.llm._chans.pop("llmquota", None)
+        _a = rt.llm.ask("llmquota", "第一次")
+        rt.llm.wait("llmquota", _a.get("job"), 10)
+        _cq = rt.llm._chans["llmquota"].caller
+        _n0 = len(_cq.sent)
+        _b = rt.llm.ask("llmquota", "第二次")
+        check("今日轮数用尽 → rejected，并说清在哪调",
+              _b.get("status") == "rejected" and "daily_rounds" in (_b.get("text") or ""),
+              str(_b)[:160])
+        check("被拒时**一个请求都没发出去**（额度按真发出去的轮算）",
+              len(_cq.sent) == _n0, f"{_n0} -> {len(_cq.sent)}")
+
+        # ⑤ 模型卡住 → timeout（不是 error，也不是永远 running）
+        rt.llm._chans.pop("llmtest", None)
+        _FakeCaller.script[:] = [("hang",)]
+        _r4 = rt.llm.ask("llmtest", "会超时的这一条")
+        _o4 = rt.llm.wait("llmtest", _r4.get("job"), 20)
+        check("模型卡住 → 终态 timeout",
+              _o4.get("status") == "timeout", str(_o4)[:120])
+        check("超时后我们请求了取消（否则那一轮在服务端还活着）",
+              bool(rt.llm._chans["llmtest"].caller.cancelled),
+              str(rt.llm._chans["llmtest"].caller.cancelled))
+
+        # ⑥ 服务没连上 → rejected，不抛异常
+        _Llm.CALLER_CLASS = _Down
+        rt.llm._chans.pop("llmtest", None)
+        _r5 = rt.llm.ask("llmtest", "连不上的时候")
+        _o5 = rt.llm.wait("llmtest", _r5.get("job"), 15)
+        check("aaas-service 没连上 → rejected，并说清等它起来",
+              _o5.get("status") == "rejected" and "没连上" in (
+                  _o5.get("reason") or _o5.get("text") or ""), str(_o5)[:160])
+
+        # ⑦ cancel 真的打到那一轮上（终态看 wait，与 aaas 同一条语义）
+        _Llm.CALLER_CLASS = _FakeCaller
+        rt.llm._chans.pop("llmtest", None)
+        _FakeCaller.script[:] = [("hang",)]
+        _r6 = rt.llm.ask("llmtest", "取消我")
+        rt.llm.wait("llmtest", _r6.get("job"), 0.2)
+        _cc = rt.llm.cancel("llmtest", _r6.get("job"))
+        time.sleep(0.2)
+        check("cancel 只表示受理，且真的打到了那一轮",
+              _cc.get("status") == "cancelling"
+              and bool(rt.llm._chans["llmtest"].caller.cancelled), str(_cc)[:100])
+
+        # ⑧ 用量：没上报就是 None，**不是 0**；账本要落盘
+        _FakeCaller.script[:] = [("ok", "没报用量", (None, None))]
+        _r7 = rt.llm.ask("llmtest", "这一轮服务端不报用量")
+        rt.llm.wait("llmtest", _r7.get("job"), 10)
+        _u = rt.llm.usage("llmtest")["pids"]["llmtest"]
+        check("某一轮没上报 usage → tokens 是 None，不是 0（不估算）",
+              _u["tokens"] is None and _u["unknown"] >= 1, str(_u))
+        check("用量账本落盘（重启不会多一天额度）",
+              (WS / "llm-usage.json").is_file())
+
+        # ⑨ 四态：可用 / 未声明 / 不通 —— 说的是真相，不是愿望
+        _s1 = Link(rt, WS, {}, "llmtest")._services_section()
+        check("可用态：写清怎么调、别怎么调", "ctx.llm.ask" in _s1
+              and "别同步等" in _s1, _s1[:160])
+        _s2 = Link(rt, WS, {}, "pomodoro")._services_section()
+        check("没在 plugin.json 声明 → 写「现在会被拒」+ 在哪补（不说「你有…」）",
+              "现在会被拒" in _s2 and "daily_rounds" in _s2, _s2[:200])
+        _ch = rt.llm._chans.get("llmtest") or rt.llm._chan("llmtest")
+        _keep = (_ch.caller, _ch.error)
+        _ch.caller, _ch.error = None, "connection refused"
+        _s3 = Link(rt, WS, {}, "llmtest")._services_section()
+        _ch.caller, _ch.error = _keep
+        check("不通态：写「现在不通，别重试」", "现在不通" in _s3, _s3[:200])
+
+        # ⑩ 预算预留：agent.md 写满时，新的 {{services}} 不许挤掉它
+        _md = WS / "plugins" / "llmtest" / "agent.md"
+        _md.write_text("- " + "规矩" * 590, encoding="utf-8")
+        _ins = Link(rt, WS, {}, "llmtest").instructions()
+        check("agent.md 写满时仍然**全文都在**（平台的话可以短，自我不能被挤掉）",
+              _md.read_text(encoding="utf-8").strip() in _ins, f"{len(_ins)} 字符")
+        check("整份 instructions 没超协议上限", len(_ins) <= MAX_INSTRUCTIONS,
+              f"{len(_ins)} 字符")
+
+        # ⑩b 老工作台的模板里没有 {{services}}（workspace/ 是用户数据，升级不覆盖）。
+        # 缺了就追加 —— 否则这个功能在**已经存在的**程序上静默失效。
+        _pt = WS / "prompts" / "plugin.md"
+        _bak = _pt.read_text(encoding="utf-8")
+        try:
+            _pt.write_text(_bak.replace("{{services}}", ""), encoding="utf-8")
+            _ins_old = Link(rt, WS, {}, "llmtest").instructions()
+        finally:
+            _pt.write_text(_bak, encoding="utf-8")
+        check("老模板没有 {{services}} 时也补上了（新东西不能只在全新安装里生效）",
+              "ctx.llm.ask" in _ins_old, _ins_old[-200:])
+
+        # ⑪ 同 pid 一次只跑一句、最多排 3 句；第 5 句直接拒
+        rt.llm._chans.pop("llmtest", None)
+        _FakeCaller.script[:] = [("hang",)] * 10
+        _rs = [rt.llm.ask("llmtest", f"排队{i}") for i in range(5)]
+        check("同 pid：1 跑 + 3 等，第 5 句 rejected（别一次投一堆）",
+              [x["status"] for x in _rs] == ["queued"] * 4 + ["rejected"],
+              str([x["status"] for x in _rs]))
+        # 收干净：这四轮是故意 hang 住的（不 hang 就测不出排队）。逐个取消，
+        # 否则它们会一直挂到 stop() —— 退出时那两条 asyncio 警告就是这么来的。
+        for _x in _rs[:4]:
+            rt.llm.cancel("llmtest", _x.get("job"))
+        time.sleep(0.4)
+    finally:
+        _Llm.CALLER_CLASS = _old_cls
+        rt.llm.stop()
+
     _tail = f"，{skipped} 跳过（判不了，不是通过）" if skipped else ""
     print(f"\n{'全绿' if bad == 0 else '有失败'}：{ok} 通过 / {bad} 失败{_tail}")
     return 0 if bad == 0 else 1
