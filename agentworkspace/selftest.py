@@ -912,8 +912,18 @@ def _run() -> int:
           ".tool .r{display:none" in html and ".tool.open .r{display:block}" in html, "")
     check("展开状态存在消息模型里，重绘不丢（gTouched / gOpen / t.open）",
           all(k in html for k in ("gTouched", "gOpen", "t.open")), "")
-    check("正在跑的那一轮自动展开（跑完自动收起）",
-          "!!S.busy[S.pid] && m === list[list.length - 1]" in html, "")
+    # 第56轮：用户要的是「默认收起、点了才开」。旧门把**自动展开**当契约写死，
+    # 于是「改行为」先要改门 —— 门守的必须是用户要的东西，不是我的上一版实现。
+    check("工具组默认收起 —— **跑着的那一轮也不自动展开**（展开只能来自人的手）",
+          "!!S.busy[S.pid] && m === list[list.length - 1]" not in html
+          and "return !!(m && m.gTouched && m.gOpen);" in html, "")
+    check("收起状态的唯一判据不读 bus/busy（「该不该展开」与「跑没跑完」是两件事）",
+          "function toolsOpen(m) {" in html and "S.busy" not in
+          html[html.index("function toolsOpen(m) {"):html.index("function toolsOpen(m) {") + 90], "")
+    check("组头与单项都把「开着还是关着」写给读屏（aria-expanded）",
+          'aria-expanded="${open' in html and 'aria-expanded="${t.open' in html, "")
+    check("收起时组头把三种不顺利各说一遍（进行中 / 有中断 / 有失败）",
+          all(k in html for k in ("'进行中'", "'有中断'", "'有失败'")), "")
     check("点击走委托（thread 每次重绘都换掉，逐个绑会全部失效）",
           "$('#stage').addEventListener('click', onThreadClick)" in html, "")
     check("重绘只在贴底时跟随滚动（人往上翻就不会被拽回来）",

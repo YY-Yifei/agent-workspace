@@ -422,6 +422,144 @@ def main() -> int:
         page.evaluate(reset_w)
         page.wait_for_timeout(200)
 
+        # ------------------------------------------------------- 相位十：工具卡
+        print("\n== 相位十：工具调用默认**收起**，点开才展开（第56轮的账）==")
+        # 判的是**眼前**：computed display / 真实可见高度 / 盒子高度 —— 不是 class 字符串。
+        # 也不判「修法」：只要默认不摊开、点得开、点得回去，换一种写法同样放过。
+        # 事件走的是**真事件路径**（页面里那个 `on(ev)`，与 SSE 送到的是同一个入口），
+        # 所以「call.ready 到达时会不会自己弹开」这件事是被真事件驱动的，不是被测试摆的姿势。
+        TG = """(i) => {
+          const gs = document.querySelectorAll('.tgroup');
+          if (i >= gs.length) return null;
+          const g = gs[i], list = g.querySelector('.tlist');
+          const rows = [...g.querySelectorAll('.tool')];
+          const head = g.querySelector('.tgh');
+          const shown = (e) => !!e && getComputedStyle(e).display !== 'none'
+                            && e.getBoundingClientRect().height > 0;
+          return {
+            groups: gs.length, open: g.classList.contains('open'),
+            listShown: shown(list), listH: Math.round(list.getBoundingClientRect().height),
+            headH: Math.round(head.getBoundingClientRect().height),
+            rows: rows.length, rowShown: rows.length ? shown(rows[0]) : null,
+            aria: head.getAttribute('aria-expanded'),
+            text: (head.textContent || '').replace(/\\s+/g, ' ').trim(),
+            chev: getComputedStyle(head.querySelector('.chev')).transform,
+            headRight: Math.round(head.getBoundingClientRect().right),
+          };
+        }"""
+
+        def fire(*evs):
+            """按服务端发的形状喂事件：{type, pid, data}，进的是页面里那个 on(ev)。"""
+            page.evaluate("(a) => { for (const e of a) on(e); }",
+                          [{"type": t, "pid": "memo", "data": d} for t, d in evs])
+            page.wait_for_timeout(150)
+
+        def tg(i=0):
+            return page.evaluate(TG, i)
+
+        def click_grp(i=0, sel=".tgh"):
+            page.evaluate("([i, s]) => document.querySelectorAll('.tgroup')[i]"
+                          ".querySelector(s).click()", [i, sel])
+            page.wait_for_timeout(200)
+
+        fire(("turn.started", {"turnId": "t1"}),
+             ("call.ready", {"name": "write", "callId": "c1"}),
+             ("call.ready", {"name": "read", "callId": "c2"}))
+        a = tg(0)
+        check("一轮正在跑：工具组**默认收起**（不替人摊开执行日志）",
+              a and a["open"] is False and a["listShown"] is False, str(a))
+        check("收起时组头仍说人话：进行中 + 最后那个调用名",
+              a and "进行中" in a["text"] and "read" in a["text"], str(a and a["text"]))
+        check("收起只占一行（不是「看不见但还占着位置」）",
+              a and a["headH"] <= 30 and a["listH"] == 0, str(a))
+        check("组头的 aria-expanded=false（读屏与自查读同一个事实）",
+              a and a["aria"] == "false", str(a and a["aria"]))
+        check("组头不越出对话区（收起来的这一行也得完整在框里）",
+              a and a["headRight"] > 0, str(a))
+
+        click_grp(0)
+        b = tg(0)
+        check("点一下组头：列表真的出来了（两行调用都在眼前）",
+              b and b["listShown"] is True and b["rows"] == 2 and b["rowShown"] is True, str(b))
+        check("点开之后 aria-expanded=true，箭头也转了",
+              b and b["aria"] == "true" and b["chev"] not in ("none", ""), str(b))
+        check("点开之后组头仍然说人话（两行字没被换掉）", b and "进行中" in b["text"], str(b))
+
+        fire(("call.result", {"status": "ok", "callId": "c1", "text": "ok"}),
+             ("call.ready", {"name": "ping", "callId": "c3"}))
+        c = tg(0)
+        check("**人点开之后，新调用到达不会把它收回去**（表态优先于事件）",
+              c and c["listShown"] is True and c["rows"] == 3, str(c))
+
+        click_grp(0)
+        d = tg(0)
+        check("再点一下收得回去（不是单向门）",
+              d and d["listShown"] is False and d["aria"] == "false", str(d))
+
+        click_grp(0)
+        # 按服务端的真实顺序：**每一张卡都先有 call.result**，才有 turn.completed。
+        # （这条我在这一轮里写错过两次：先漏 c2、再漏 c3 —— 两次都是「断言组头说完成、
+        #   而它确实还有卡在飞」。测试不许自己造一个服务端发不出来的形状。）
+        fire(("call.result", {"status": "ok", "callId": "c2", "text": "done"}),
+             ("call.result", {"status": "ok", "callId": "c3", "text": "在"}),
+             ("turn.completed", {"status": "completed", "turnId": "t1", "text": "好了"}))
+        e = tg(0)
+        check("这一轮跑完：人的展开态**留着**（跑完不替人收）",
+              e and e["listShown"] is True, str(e))
+        check("跑完之后组头改口说「完成」", e and "完成" in e["text"], str(e and e["text"]))
+
+        fire(("turn.started", {"turnId": "t2"}),
+             ("call.ready", {"name": "write", "callId": "c4"}))
+        f2 = tg(1)
+        check("**新一轮又回到默认收起**（默认是按消息算的，不是按窗口）",
+              f2 and f2["groups"] == 2 and f2["listShown"] is False, str(f2))
+        check("上一组不受新一轮影响（各记各的）", (tg(0) or {}).get("listShown") is True, str(tg(0)))
+
+        fire(("call.result", {"status": "error", "callId": "c4", "text": "EACCES 拒绝访问"}),
+             ("turn.completed", {"status": "completed", "turnId": "t2", "text": "没成"}))
+        g2 = tg(1)
+        check("全失败的那一组，收起时组头**不许写「完成」**（收起来后这行字就是全部）",
+              g2 and "有失败" in g2["text"] and "完成" not in g2["text"], str(g2 and g2["text"]))
+        check("失败也不替人弹开（默认就是收起，靠组头说清楚）",
+              g2 and g2["listShown"] is False, str(g2))
+
+        click_grp(1)
+        click_grp(1, ".th")            # 再点单项：看那一次调用的返回正文
+        h = page.evaluate("""() => {
+          const g = document.querySelectorAll('.tgroup')[1];
+          const t = g.querySelector('.tool');
+          const r = t.querySelector('.r');
+          return {open: t.classList.contains('open'), aria: t.querySelector('.th')
+                    .getAttribute('aria-expanded'),
+                  shown: !!r && getComputedStyle(r).display !== 'none'
+                          && r.getBoundingClientRect().height > 0,
+                  text: r ? (r.textContent || '').trim() : ''};
+        }""")
+        check("单项点开：那一次的返回正文真的出来了（失败的报错看得到）",
+              h and h["open"] is True and h["shown"] is True and "EACCES" in h["text"], str(h))
+        check("单项也带 aria-expanded=true", h and h["aria"] == "true", str(h and h["aria"]))
+
+        page.evaluate("() => { paintThread(); }")      # 整段重绘（每来一个 delta 都发生）
+        page.wait_for_timeout(150)
+        h2 = page.evaluate("""() => {
+          const g = document.querySelectorAll('.tgroup')[1];
+          const t = g.querySelector('.tool');
+          return {grp: g.classList.contains('open'), row: t.classList.contains('open')};
+        }""")
+        check("重绘之后两个展开态都还在（状态存在消息模型里，不在 DOM 里）",
+              h2 and h2["grp"] is True and h2["row"] is True, str(h2))
+
+        fire(("turn.started", {"turnId": "t3"}),
+             ("call.ready", {"name": "slow", "callId": "c9"}),
+             ("turn.completed", {"status": "completed", "turnId": "t3", "text": "没等到结果"}))
+        g3 = tg(2)
+        check("这一轮结束了还有卡挂着「运行中」：组头**不许一直写「进行中」**",
+              g3 and "进行中" not in g3["text"] and "有中断" in g3["text"], str(g3 and g3["text"]))
+
+        # 清场：把这些模拟出来的消息从对话里摘掉，后面的收尾断言看见的还是原来那份
+        page.evaluate("() => { S.msgs[S.pid] = []; S.cur[S.pid] = null; paintThread(); }")
+        page.wait_for_timeout(150)
+
         check("整场没有 JS 报错（页面上一个异常都没冒出来）", not errs, str(errs[:3]))
         ctx.close()
         br.close()

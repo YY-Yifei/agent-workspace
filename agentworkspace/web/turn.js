@@ -95,7 +95,7 @@
   function canSubmit(phase) { return (phase || IDLE) === IDLE; }
   // 现在能不能停：只有真在跑能停。
   function canStop(phase) { return phase === RUNNING; }
-  // 闸门关着吗（界面据此画「…」和自动展开工具组）。
+  // 闸门关着吗（界面据此画「…」、并决定「现在能不能再发」）。
   function isBusy(phase) { return (phase || IDLE) !== IDLE; }
 
   /* 按钮长什么样。label / cls / disabled / action 四样就够，

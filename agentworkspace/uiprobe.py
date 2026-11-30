@@ -84,6 +84,20 @@ JS_MAIN = r"""
   paintThread();
   out.toolStillOpen = document.querySelector('.tool').classList.contains('open');
 
+  /* 3b) 一轮**正在跑**的时候也不替人摊开 —— 第56轮的账：缺陷只在「忙」时出现，
+     而上面那几条全是「不忙」的静态消息，所以它们当时全绿。 */
+  S.busy[S.pid] = true;
+  push(S.pid, {role: 'it', text: '', tools: [
+    {label: '🛠 开发者 · read', status: '运行中', text: ''}]});
+  paintThread();
+  const all = document.querySelectorAll('.tgroup');
+  const lastG = all[all.length - 1];
+  out.busyOpen = lastG.classList.contains('open');
+  out.busyList = getComputedStyle(lastG.querySelector('.tlist')).display;
+  out.busyHead = lastG.querySelector('.tgh').textContent.replace(/\s+/g, ' ').trim();
+  S.busy[S.pid] = false;
+  paintThread();
+
   // 4) 设置入口：在**左下角**，而且它不是程序
   const rail = document.querySelector('#rail');
   const setb = document.querySelector('#setbtn');

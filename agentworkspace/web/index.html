@@ -251,7 +251,9 @@
   .md del{opacity:.7}
   /* 工具调用：默认**一行**。
      一轮里可能有二十次调用，全摊开就是拿执行日志当聊天记录 ——
-     注意力被吃掉，人真正要读的那句话反而找不到。 */
+     注意力被吃掉，人真正要读的那句话反而找不到。
+     第56轮起连「正在跑的那一轮」也不自动摊开：展开只由人点（组头那行字负责
+     说清在干什么、有没有失败）。收起/展开都只是一条消息上的一个记号。 */
   .tgroup{margin-top:10px}
   .tgh{display:flex;align-items:center;gap:6px;width:100%;border:0;background:transparent;
     padding:2px 0;color:var(--dim);font:inherit;font-size:12px;cursor:pointer;text-align:left;
@@ -1695,12 +1697,16 @@ function paintThread() {
   if (atBottom) el.scrollTop = el.scrollHeight;
 }
 
-/* 这一组工具现在该展开吗？——只有一个判据，三处共用。
-   用户没表过态时：正在跑就展开（看得见它在干什么），跑完就收起（回到安静）。 */
+/* 这一组工具现在该展开吗？——只有一个判据：**人点开过**。
+   默认是收起的。原来那条是「正在跑就替人摊开」，理由是「看得见它在干什么」；
+   但真正在跑的时候人读的是回答，而一轮里可能有二十次调用 —— 摊开等于拿执行日志
+   当聊天记录，注意力被占满，要读的那句话反而找不到。
+   收起不等于不知道它在干什么：组头一直写着「进行中」和最后那个调用的名字。
+   状态只存在**这一条消息**上（gTouched / gOpen）：重绘不丢；新一轮是新消息，
+   于是自然回到默认。这里**不读** S.busy、也不问「是不是最后一条」——
+   「该不该展开」和「这一轮跑没跑完」是两件事，混在一起就又变成替人做主了。 */
 function toolsOpen(m) {
-  if (m.gTouched) return !!m.gOpen;
-  const list = msgs(S.pid);
-  return !!S.busy[S.pid] && m === list[list.length - 1];
+  return !!(m && m.gTouched && m.gOpen);
 }
 
 /* 智能体说的话 → Markdown（md.js）；人说的话 → 原文。
@@ -1799,22 +1805,28 @@ function toolsHtml(m) {
   /* 被打断的那一张不能算「完成」：组头写「完成」、卡上写「已中断」、尾巴写
      「已停止」—— 三句话互相打架。它单独占一档。 */
   const cut = list.some((t) => t.status === '已中断');
+  /* 失败（error / rejected / 服务端原样转来的任何 status）也别混进「完成」。
+    默认收起之后，组头这行字就是**全部**信号 —— 全失败却写「完成」，
+     那等于收起来的这一行在替失败打掩护。四档：进行中 / 有中断 / 有失败 / 完成。 */
+  const bad = list.some((t) => t.status && t.status !== '运行中' && t.status !== '完成'
+                              && t.status !== 'ok' && t.status !== '已中断');
   const lastOne = list[list.length - 1];
   // 收起时也要有一句人话：跑着就报「正在做什么」，跑完就报「做了几次」。
   const sum = run ? esc(lastOne.label) : `${list.length} 次工具调用`;
   let head = '完成', headCls = '';
   if (run) { head = '进行中'; headCls = ' run'; }
   else if (cut) { head = '有中断'; headCls = ' bad'; }
+  else if (bad) { head = '有失败'; headCls = ' bad'; }
   const rows = list.map((t, i) => {
     const bad = t.status && t.status !== '运行中' && t.status !== '完成' && t.status !== 'ok';
     const cls = t.status === '运行中' ? ' run' : (bad ? ' bad' : '');
     return `<div class="tool${t.open ? ' open' : ''}" data-ti="${i}">
-      <button class="th" type="button"><span class="t">${esc(t.label)}</span>
+      <button class="th" type="button" aria-expanded="${t.open ? 'true' : 'false'}"><span class="t">${esc(t.label)}</span>
         <span class="st${cls}">${esc(t.status || '')}</span></button>
       ${t.text ? `<div class="r">${esc(t.text)}</div>` : ''}</div>`;
   }).join('');
   return `<div class="tgroup${open ? ' open' : ''}" data-mi="${m._i}">
-    <button class="tgh" type="button"><span class="chev">▶</span>
+    <button class="tgh" type="button" aria-expanded="${open ? 'true' : 'false'}"><span class="chev">▶</span>
       <span class="sum">${sum}</span>
       <span class="st${headCls}">${head}</span></button>
     <div class="tlist">${rows}</div></div>`;
@@ -1969,6 +1981,11 @@ function on(ev) {
         push(pid, { role: 'it', note: true, tools: [],
                     text: '已停止 · 这一轮不是你请求的停止，答案留在上下文里' });
       } else {
+        /* 这一轮到此为止了，可还有卡挂着「运行中」—— 那条 call.result 永远不会来
+           （事件丢了、上游直接收尾）。不就地收尾，收起之后的组头会**一直**写着
+           「进行中」，而这一轮早就结束了：默认收起之后，这行字就是全部信号。
+           用上面那一支同一个词（已中断 = 这次调用没跑完），不另造第五种说法。 */
+        if (m) for (const t of (m.tools || [])) if (t.status === '运行中') t.status = '已中断';
         dropEmpty(pid, m);
         if (failed) {
           push(pid, { role: 'it', note: true, tools: [],

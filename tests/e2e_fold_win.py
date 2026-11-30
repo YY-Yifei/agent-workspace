@@ -276,6 +276,70 @@ def main() -> int:
         check("点竖窄条还能展开", r2.page.is_visible("#chatpane") is True, "")
         check("展开也写回存储（'0'）",
               r2.page.evaluate("localStorage.getItem('ws.chatfold.memo')") == "0", "")
+        # ---- 工具卡：默认收起、点开才展开（第56轮）
+        # 走的是页面里那个 on(ev) —— 与 SSE 送到的是同一个入口，不是测试摆的姿势。
+        r2.page.evaluate("""() => {
+          const pid = S.pid;
+          on({type:'turn.started', pid, data:{turnId:'w1'}});
+          on({type:'call.ready', pid, data:{name:'write', callId:'wc1'}});
+          on({type:'call.result', pid, data:{status:'ok', callId:'wc1', text:'{"ok":1}'}});
+          on({type:'call.ready', pid, data:{name:'read', callId:'wc2'}});
+          on({type:'call.result', pid, data:{status:'error', callId:'wc2', text:'EACCES 拒绝访问'}});
+          on({type:'turn.completed', pid, data:{status:'completed', turnId:'w1', text:'好'}});
+        }""")
+        r2.page.wait_for_timeout(400)
+
+        def tg2():
+            return r2.page.evaluate("""() => {
+              const g = document.querySelector('.tgroup');
+              if (!g) return null;
+              const list = g.querySelector('.tlist'), head = g.querySelector('.tgh');
+              const rows = [...g.querySelectorAll('.tool')];
+              const shown = (e) => !!e && getComputedStyle(e).display !== 'none'
+                                && e.getBoundingClientRect().height > 0;
+              return {
+                open: g.classList.contains('open'), listShown: shown(list),
+                listH: Math.round(list.getBoundingClientRect().height),
+                headH: Math.round(head.getBoundingClientRect().height),
+                rows: rows.length, aria: head.getAttribute('aria-expanded'),
+                text: (head.textContent || '').replace(/\s+/g, ' ').trim(),
+              };
+            }""")
+
+        t0 = tg2()
+        check("真窗口里工具组**默认收起**（列表不可见，不是「看不见但占着位置」）",
+              t0 and t0["open"] is False and t0["listShown"] is False
+              and t0["listH"] == 0 and t0["headH"] <= 30, str(t0))
+        check("真窗口里组头说人话：两行字（次数 + 状态）",
+              t0 and "次工具调用" in t0["text"] and t0["rows"] == 2, str(t0))
+        # 一条失败的调用：收起来时组头必须说「有失败」，不许说「完成」
+        check("真窗口里一条失败 → 组头写「有失败」（收起时这行字就是全部信号）",
+              t0 and "有失败" in t0["text"] and "完成" not in t0["text"],
+              str(t0 and t0["text"]))
+        check("真窗口里 aria-expanded=false", t0 and t0["aria"] == "false", str(t0))
+
+        r2.page.click(".tgh")
+        r2.page.wait_for_timeout(300)
+        t1 = tg2()
+        check("真窗口里点一下列表真出来（有高度、两行都在），aria 跟着翻",
+              t1 and t1["listShown"] is True and t1["listH"] > 0
+              and t1["aria"] == "true", str(t1))
+        r2.page.click(".tool .th")
+        r2.page.wait_for_timeout(300)
+        t2 = r2.page.evaluate("""() => {
+          const t = document.querySelector('.tool');
+          const r = t.querySelector('.r');
+          return {open: t.classList.contains('open'),
+                  shown: !!r && getComputedStyle(r).display !== 'none'
+                          && r.getBoundingClientRect().height > 0,
+                  text: r ? (r.textContent || '').trim() : ''};
+        }""")
+        check("真窗口里再点单项：那一次的返回正文真的出来了",
+              t2 and t2["open"] is True and t2["shown"] is True and t2["text"], str(t2))
+        shot2 = tmp / "win2" / "tools-real.png"
+        r2.page.screenshot(path=str(shot2))
+        print(f"  截图：{shot2}")
+
         check("第二轮也没有 JS 报错", not r2.errors, "; ".join(r2.errors)[:300])
     finally:
         r2.shut()
