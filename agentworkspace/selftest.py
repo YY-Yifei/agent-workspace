@@ -229,9 +229,17 @@ def _run() -> int:
     check("小助理没有别人的工具",
           not any(w.startswith(("pomodoro_", "todo_")) for w in mine), str(sorted(mine)))
 
-    check("pomodoro 的上下文里没有手（结构上不能造程序）",
-          all(w.startswith("pomodoro_") for w in rt.capabilities_of("pomodoro")),
-          str(sorted(rt.capabilities_of("pomodoro"))))
+    _pc = rt.capabilities_of("pomodoro")
+    check("pomodoro 的上下文里没有小助理的手（结构上不能造程序）",
+          not any(w.startswith("assistant_") for w in _pc), str(sorted(_pc)))
+    # 第58轮：每只程序都带着「自己」那三件，而且**不需要**开发者模式 ——
+    # 「我是谁 / 我的规矩 / 改我的规矩」不是人借出来的手（见 selftools.py）。
+    check("每只程序都带着自我工具集（self_*），不用拨开关",
+          {"self_whoami", "self_rules", "self_rules_write"} <= set(_pc),
+          str(sorted(_pc)))
+    check("小助理自己没有 self_*（它的自我是 workspace/prompts/assistant.md："
+          "改了影响整台机器，那得由人改）",
+          not any(w.startswith("self_") for w in mine), str(sorted(mine)))
     check("别的程序拿不到「造程序」那只手（dev_plugin_write 是改自己，另一回事）",
           not any(w.endswith("_plugin_write") and not w.startswith("dev_")
                   for pid, p in rt.plugins.items() for w in rt.capabilities_of(pid)),
@@ -533,10 +541,15 @@ def _run() -> int:
     p_l = Link(rt, WS, {}, "pomodoro")
     tools = p_l._tools()
     names = [t.declaration.name for t in tools]
-    check("pomodoro 的声明里全是 pomodoro_*",
-          names and all(n.startswith("pomodoro_") for n in names), str(names))
-    check("它的指令里没有「造程序」这条路",
-          "plugin_write" not in p_l.instructions() and "插件契约" not in p_l.instructions())
+    check("pomodoro 的声明 = 自己的 + 自我工具集（没有 assistant_*、没有 dev_*）",
+          bool(names) and all(n.startswith(("pomodoro_", "self_")) for n in names)
+          and not any(n.startswith(("assistant_", "dev_")) for n in names), str(names))
+    check("自我工具集恰好三件（要多一件，得先写在这条门里）",
+          sorted(n for n in names if n.startswith("self_"))
+          == ["self_rules", "self_rules_write", "self_whoami"], str(names))
+    check("它的指令里没有小助理的造程序手（plugin_write / 插件契约）",
+          "plugin_write" not in p_l.instructions()
+          and "插件契约" not in p_l.instructions())
     check("它的指令里有自己的名字与能力",
           "番茄钟" in p_l.instructions() and "pomodoro_start" in p_l.instructions(),
           p_l.instructions()[:80])
@@ -654,8 +667,8 @@ def _run() -> int:
           rt.dev_path.parent == WS and "plugins" not in rt.dev_path.parts,
           str(rt.dev_path))
     own = sorted(rt.capabilities_of(pid))
-    check("关着的时候，一个程序只有自己的能力",
-          bool(own) and all(w.startswith(pid + "_") for w in own), str(own))
+    check("关着的时候，一个程序有「自己的能力 + 自我工具集」",
+          bool(own) and all(w.startswith((pid + "_", "self_")) for w in own), str(own))
     check("关着的时候看不见任何一只借来的手",
           not any(w.startswith(("assistant_", "dev_")) for w in own), str(own))
 
@@ -663,7 +676,7 @@ def _run() -> int:
     check("人拨开关 → ok 且 dev=True",
           r.get("status") == "ok" and r.get("dev") is True, str(r)[:140])
     dev_caps = sorted(rt.capabilities_of(pid))
-    borrowed = [w for w in dev_caps if not w.startswith(pid + "_")]
+    borrowed = [w for w in dev_caps if not w.startswith((pid + "_", "self_"))]
     # 第49轮加了一项 dev_style_guide（样式指南）。这份清单是**白名单**，不是计数：
     # 多一项要在这里显式加，少一项会立刻红 —— 开发者模式的边界靠它钉着。
     check("打开后借到的**恰好**是这十六项（多一项都算越界）",
@@ -4315,6 +4328,133 @@ def _run() -> int:
               _gone == ["turn.js"], str(_gone))
     finally:
         shutil.rmtree(_box, ignore_errors=True)
+
+    print("[58] 自我：每个程序的 agent 都能写自己的规矩 —— 写得进、看得见、退得回")
+    from . import pluginvcs as _vcs
+    from .toolbox import MAX_RULES, _commit
+    # 装配点（toolbox / devtools / selftools 的 _RT）是**进程级**的：前面的相位另建过
+    # 内核（那台 rt2），谁最后 _install 谁就是「当前这套」。这一节要动的是 rt 里的程序
+    # 和它的盘，所以先把装配点指回来 —— 并留一条门盯着这件事（下一条 check 就是它）。
+    from . import devtools as _dt, selftools as _st, toolbox as _tb
+    _tb._install(rt)
+    _dt._install(rt)
+    _st._install(rt)
+    check("自我工具集装在这一套内核上（不是前面相位留下的另一套）",
+          _st._RT is rt and _tb._RT is rt)
+
+    _pid = "pomodoro"
+    _pdir = WS / "plugins" / _pid
+    _md = _pdir / "agent.md"
+    check("起点：这个程序还没有 agent.md（下面每一步都是自己长出来的）", not _md.is_file())
+
+    # ① 写得进：走同一个 dispatch、同一条落盘路径（不是谁偷偷 open() 一个文件）
+    _r = rt.dispatch("self", "rules_write",
+                     {"text": "- 用户说「开始」就按 25 分钟。\n- 别问参数。", "why": "第58轮自检"},
+                     source="agent", caller=_pid)
+    check("self_rules_write 写进去了（走同一个 dispatch）", _r.status == "ok", str(_r)[:120])
+    _after = _md.read_text(encoding="utf-8") if _md.is_file() else ""
+    check("盘上真的是那句话", "别问参数" in _after, _after[:60])
+
+    # ② 下一轮就生效：它自己的上下文里有这一段，而且**排在平台规矩之后**
+    _ins = Link(rt, WS, {}, _pid).instructions()
+    check("下一轮的自我认知里就有这一段", "别问参数" in _ins, _ins[-100:])
+    check("平台规矩在前、自己的规矩在后（追加，不是替换）",
+          ("你自己的规矩" in _ins and "你是谁" in _ins
+           and _ins.index("你是谁") < _ins.index("你自己的规矩")), _ins[:40])
+    _tail_ins = _ins[_ins.index("你自己的规矩"):][:80] if "你自己的规矩" in _ins else ""
+    check("自己的规矩带位置标记：不能推翻上面", "不能" in _tail_ins, _tail_ins)
+    check("指令不再说「你不能造程序」（上一版那句是谎）", "你不能造程序" not in _ins)
+    check("指令说清「你能写自己的规矩」", "self_rules_write" in _ins)
+    check("整份 instructions 没超协议上限", len(_ins) <= MAX_INSTRUCTIONS, f"{len(_ins)} 字符")
+
+    # ③ 记版本：改坏了能退回去（自演化的前提）
+    _okv, _whyv = _vcs.available()
+    if not _okv:
+        skip("agent.md 记版本（这台机器没有版本化）", _whyv)
+    else:
+        _tracked = _vcs.tracked(_pdir)
+        check("agent.md 进了版本白名单（不然改坏了回不去）", "agent.md" in _tracked, str(_tracked))
+        _vers = _vcs.versions(_pdir, limit=3)
+        check("写一次 = 记一版", bool(_vers), str(_vers[:1]))
+        _blob = _vcs.read_at(_pdir, _vers[0]["sha"], "agent.md") if _vers else None
+        check("那一版里读得回 agent.md 的字节",
+              bool(_blob) and "别问参数" in _blob.decode("utf-8"), str(_blob)[:40])
+        check("is_tracked_path 也认它（读/写/回退问同一份白名单）",
+              _vcs.is_tracked_path("agent.md"))
+
+    # ④ 上限：写成长文就拒，且盘上不许留半个文件
+    _too = "- " + "很长的规矩。" * 300
+    try:
+        _commit(_pid, {"agent.md": _too})
+        _blocked, _why_blocked = False, ""
+    except ValueError as _exc:
+        _blocked, _why_blocked = ("太长" in str(_exc)), str(_exc)
+    check(f"超过 {MAX_RULES} 字符被拒（{len(_too)} 字符），并说清为什么",
+          _blocked, _why_blocked[:100])
+    # 先判存在再读：白名单一旦退回旧状态，agent.md 根本不存在 —— 直接
+    # read_text 会把自检**炸停**在这一行，后面的门一条都不跑（炸停 ≠ 报红）。
+    _now = _md.read_text(encoding="utf-8") if _md.is_file() else ""
+    check("被拒之后盘上还是上一版（没写半个文件）", _now == _after)
+
+    # ⑤ 白名单没被顺手放开：只多了 agent.md 这一个名字
+    for _bad in ("data/store.json", "agent.md.bak", "web/x.js", "../backend.py"):
+        try:
+            _commit(_pid, {_bad: "x"})
+            _opened = True
+        except ValueError:
+            _opened = False
+        check(f"仍然拒写 {_bad}", not _opened)
+
+    # ⑥ 空串 = 清空（文件还在：历史里看得见「清空」这件事）
+    _r = rt.dispatch("self", "rules_write", {"text": "", "why": "清空"},
+                     source="agent", caller=_pid)
+    check("空串 = 清空，文件还在、内容为空",
+          _r.status == "ok" and _md.is_file() and not _md.read_text(encoding="utf-8").strip(),
+          str(_r)[:100])
+    check("清空之后，它自己的规矩那一节就不出现了",
+          "你自己的规矩" not in Link(rt, WS, {}, _pid).instructions())
+
+    # ⑦ 隔离：这一组只在「某个程序自己的对话里」可用
+    _r = rt.dispatch("self", "rules_write", {"text": "x"}, source="agent", caller="assistant")
+    check("小助理调不动自我工具（结构上，不是提示词里劝）", _r.status == "rejected", str(_r)[:100])
+    _r = rt.dispatch("self", "rules", {}, source="agent")
+    check("没有 caller 时也调不动（人点按钮 ≠ 程序在说话）", _r.status == "rejected", str(_r)[:100])
+
+    # ⑧ 两组叠加，不是二选一
+    rt.set_dev(_pid, True)
+    _both = sorted(rt.capabilities_of(_pid))
+    _r_on = rt.dispatch("self", "whoami", {}, source="agent", caller=_pid)
+    rt.set_dev(_pid, False)
+    _r_off = rt.dispatch("self", "whoami", {}, source="agent", caller=_pid)
+    check("开发者模式开着时 self_* 一项没少（两组是叠加）",
+          "self_rules_write" in _both and "dev_plugin_write" in _both, str(_both[:6]))
+    check("self_whoami 说清三种距离（自己的规矩 / 自己的代码 / 别的程序）",
+          _r_off.status == "ok" and "agent.md" in _r_off.text
+          and "开发者模式" in _r_off.text and "小助理" in _r_off.text, _r_off.text[:120])
+    check("whoami 不撒谎：dev 关着说「改不了」，开着说「能改」",
+          "现在改不了" in _r_off.text and "现在能改" in _r_on.text,
+          (_r_off.text[:60], _r_on.text[:60]))
+
+    # ⑨ 造程序那一侧：小助理写 agent.md 的初版，也是同一条路
+    _memo = WS / "plugins" / "memo"
+    # 这里必须包 try：白名单一旦退回旧状态，`_commit` 会抛 ValueError ——
+    # 不接住，自检就**炸停**在这一行（后面的门一条都不跑），而「炸停」不是「报红」。
+    try:
+        _commit("memo", {"agent.md": "- 记一句话就够，别问分类。"})
+        _memo_ok = True
+    except ValueError:
+        _memo_ok = False
+    check("小助理写初版（plugin_write 收 agent.md）",
+          _memo_ok and "别问分类" in Link(rt, WS, {}, "memo").instructions())
+    check("初版也进了 memo 自己的版本历史",
+          (not _okv) or ("agent.md" in _vcs.tracked(_memo)), str(_vcs.tracked(_memo)))
+    _left = [p for p in WS.rglob("agent.md")]
+    # 判据是「它落在谁的地盘上」：程序目录（自己的文件）与 .backup/<pid>（它自己的
+    # 后悔药）都算对；**data/ 里一个都不许有** —— 那是用户攒下来的东西。
+    check("agent.md 只长在程序自己的地盘上（data/ 里一个都没有）",
+          bool(_left) and not any("data" in p.parts for p in _left)
+          and all(("plugins" in p.parts) or (".backup" in p.parts) for p in _left),
+          str(_left))
 
     _tail = f"，{skipped} 跳过（判不了，不是通过）" if skipped else ""
     print(f"\n{'全绿' if bad == 0 else '有失败'}：{ok} 通过 / {bad} 失败{_tail}")

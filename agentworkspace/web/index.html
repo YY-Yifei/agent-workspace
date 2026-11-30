@@ -537,7 +537,7 @@ const esc = (s) => String(s ?? '').replace(/[&<>"]/g,
 /* 全部状态就这一个对象：程序清单、每个程序的对话、每个程序的连接情况。
    没有第二份「界面状态」—— 界面是它的投影，不是它的所有者。 */
 const S = {
-  programs: [], agents: {}, native: {}, devtools: null, pid: null,
+  programs: [], agents: {}, native: {}, devtools: null, selftools: null, pid: null,
   stitle: {},        // 每个程序当前会话的标题（悬停里那句「当前会话：…」）
   settings: { url: '', theme: 'auto' },   // theme: auto | dark | light
   vcs: { enabled: false, reason: '' },   // 版本化开关（内核没装 pure-python-git 时为 false）
@@ -574,6 +574,7 @@ async function loadState() {
   S.programs = st.programs || [];
   S.native = st.native || {};
   S.devtools = st.devtools || null;   // 只为工具卡写清「谁在动手」，不进左侧栏
+  S.selftools = st.selftools || null; // 同上：self_* 的标签靠它
   S.settings = st.settings || S.settings;   // 两项：连哪个道（url）+ 什么外观（theme）
   applyTheme(S.settings.theme);             // 真源到了就重贴：缓存只管第一帧
   S.vcs = st.vcs || S.vcs;                  // 版本化是否可用：门只搬运，不重新发明
@@ -2059,7 +2060,8 @@ function on(ev) {
 /* 谁的能力，就报谁的名字：开发者模式下，一个程序借来的手仍然是小助理的手，
    工具卡上写「小助理 · write」比写「心情日记 · write」诚实。 */
 function labelOf(pid, wire) {
-  for (const p of (S.devtools ? [...S.programs, S.devtools] : S.programs)) {
+  for (const p of [...S.programs, ...(S.devtools ? [S.devtools] : []),
+                   ...(S.selftools ? [S.selftools] : [])]) {
     const f = (p.functions || []).find((x) => x.name === wire);
     if (f) return `${p.icon || ''} ${p.title} · ${f.fn}`.trim();
   }

@@ -37,7 +37,9 @@ from pathlib import Path
 
 # ---------------------------------------------------------------- 常量
 
-TRACKED_FIXED = ("plugin.json", "backend.py")   # 顶层两个固定文件
+TRACKED_FIXED = ("plugin.json", "backend.py", "agent.md")   # 顶层三个固定文件
+# agent.md 也要进库：它是这个程序的**自我**（每轮注入的规矩）。不版本化的话，
+# 一条被改坏的规矩永远回不去 —— 而「改坏了能退」正是自演化的前提。
 TRACKED_DIR = "ui"                              # 界面目录，递归
 SKIP_PARTS = frozenset({".git", "__pycache__", "data"})   # 永不入库
 MAX_CHAIN = 500                                 # 数版本号时最多回走多少步

@@ -90,17 +90,25 @@ LOG_MAX_BYTES = 5 * 1024 * 1024      # 单个文件 5MB
 LOG_KEEP = 2                         # 保留 .1 / .2 两份（合计上限 ≈ 15MB）
 DEV_PID = "dev"      # 开发者工具集的 wire 前缀。它**不是程序**：不进左侧栏、没有界面
 
+SELF_PID = "self"    # 自我工具集的 wire 前缀（self_whoami / self_rules / self_rules_write）
+# 为什么不并进 DEV_PID：开发者模式是**人借出去的手**（改代码、读工作台文件）；
+# 「我是谁」「我的规矩」「改我的规矩」不是借来的 —— 一个没开开关的程序也还是一只
+# agent。把两件事混进同一枚开关，等于说「你没被打开开关之前不是 agent」，
+# 而那正是这一轮要拆掉的那句话（见 selftools.py）。
+
 # 不能当插件目录名的两个词。为什么必须在**装载处**拦，而不只在提示词里劝：
 # 能力面按 wire name（``<pid>_<fn>``）索引，而 ``assistant`` 是内置程序的 pid、
 # ``dev`` 是开发者工具集的 wire 前缀 —— 一个同名插件目录就能让「声明给模型的
 # 那份」和「真正被执行的那份」指向两个不同的函数。让这个局面从源头不可能出现，
 # 比在 dispatch 里猜「谁该赢」便宜得多。
-RESERVED_PIDS = {"assistant", DEV_PID}
+RESERVED_PIDS = {"assistant", DEV_PID, SELF_PID}
 
 
 def reserved_reason(pid: str) -> str:
     """保留名的一句话理由（装载处、静态校验处共用同一句）。"""
-    what = "内置程序小助理的 pid" if pid == "assistant" else "开发者工具集的 wire 前缀"
+    what = {"assistant": "内置程序小助理的 pid",
+            DEV_PID: "开发者工具集的 wire 前缀",
+            SELF_PID: "自我工具集的 wire 前缀"}.get(pid, "保留名")
     return f"{pid!r} 是保留名（{what}）：换个目录名，否则声明与执行会指向两个不同的函数"
 
 
@@ -578,6 +586,9 @@ class Runtime:
         # 开发者工具集（fn → 能力）。**不属于任何程序**：只在某个程序的开发者模式
         # 打开时，临时并进那个程序的 capabilities_of（见 devtools.py）。
         self.devtools: dict[str, Capability] = {}
+        # 自我工具集（fn → 能力）：**每个程序都有**，与开发者模式无关。同样不是程序，
+        # 不进 capabilities()，只在 capabilities_of(pid) 里对插件出现（见 selftools.py）。
+        self.selftools: dict[str, Capability] = {}
         self.version = 0                                   # 能力面版本：变了就该重新 declare
         self._subs: list[queue.Queue] = []
         self._dropped = 0                                  # 总线一共丢过多少条事件
@@ -965,8 +976,8 @@ class Runtime:
         于是「声明给模型的能力」与「真正被执行的那份」会分叉：插件目录一旦叫
         assistant，模型看到的 docstring 来自插件、跑起来的函数来自内置。
 
-        现在次序只在这里定**一次**：内置 → 插件覆盖 → 开发者工具集。声明
-        （``capabilities`` / ``capabilities_of``）与执行（``dispatch``）都从它派生。
+        现在次序只在这里定**一次**：内置 → 插件覆盖 → 开发者工具集 → 自我工具集。
+        声明（``capabilities`` / ``capabilities_of``）与执行（``dispatch``）都从它派生。
         保留名在装载处就被拒，所以「谁该赢」这个问题不再需要回答。
         """
         out: dict[str, Capability] = {c.wire: c for c in self.builtins.values()}
@@ -975,15 +986,18 @@ class Runtime:
                 out[c.wire] = c
         for c in self.devtools.values():
             out[c.wire] = c
+        for c in self.selftools.values():
+            out[c.wire] = c
         return out
 
     def capabilities(self) -> dict[str, Capability]:
         """全部能力 = 内置程序 + 所有插件。**这是模型和人都看到的同一张表。**
 
-        开发者工具集**不在其中**：它不是程序、平时不借给任何人，只在
-        ``capabilities_of`` 里对一个开了开发者模式的程序临时出现。
+        两组工具集**都不在其中**：开发者工具集只在某个程序开着开发者模式时
+        临时借出去；自我工具集只在某个程序**自己的对话里**出现。它们都不是程序。
         """
-        return {w: c for w, c in self._registry().items() if c.pid != DEV_PID}
+        return {w: c for w, c in self._registry().items()
+                if c.pid not in (DEV_PID, SELF_PID)}
 
     def capabilities_of(self, pid: str) -> dict[str, Capability]:
         """**一个程序的智能体只能看见自己那部分能力。**
@@ -992,17 +1006,23 @@ class Runtime:
         小助理的上下文里是「手」，pomodoro 的上下文里只有 pomodoro_*。
         别处不许再按 pid 过滤 —— 想改隔离程度，只改这里。
 
-        唯一的例外也是在这里给的：人给某个程序打开了**开发者模式**
-        （``dev.json``），它就能额外看见**开发者工具集**（``dev_*``）——
-        看/写文件 + 改自己，仅此。不是小助理那双手：那里有 plugin_list、
-        plugin_call、plugin_delete、shell，一个都不给（见 devtools.py）。
+        两处例外也在这里给，而且**次序就是距离**：
+
+        * **自我工具集**（``self_*``）—— 每个插件都有，不需要人拨开关。
+          它是「我是谁 / 我的规矩 / 改我的规矩」：一个程序的自我不是借来的。
+        * **开发者工具集**（``dev_*``）—— 人给这个程序打开了 ``dev.json`` 才有。
+          看/写文件 + 改自己的代码，仅此。不是小助理那双手：那里有 plugin_list、
+          plugin_call、plugin_delete、shell，一个都不给（见 devtools.py）。
+
         开关本身是人给的，所以这不是「隔离失效」，是「人临时把手借出去」；
         关掉立刻收回（``dispatch`` 里还有一次复核，不等下一轮重声明）。
         """
         own = {w: c for w, c in self._registry().items()
-               if c.pid == pid and c.pid != DEV_PID}
-        if pid in self.plugins and self.dev_mode(pid):
-            own.update({c.wire: c for c in self.devtools.values()})
+               if c.pid == pid and c.pid not in (DEV_PID, SELF_PID)}
+        if pid in self.plugins:
+            own.update({c.wire: c for c in self.selftools.values()})
+            if self.dev_mode(pid):
+                own.update({c.wire: c for c in self.devtools.values()})
         return own
 
     # -- 开发者模式 ---------------------------------------------------
@@ -1173,6 +1193,23 @@ class Runtime:
         self.version += 1
         return f"开发者工具集 {len(added)} 项：{'、'.join(sorted(added))}"
 
+    def mount_selftools(self, mod, timeout_ms: int = 30_000) -> str:
+        """把一组函数挂成**自我工具集** —— 每个程序都有，不进开发者模式那枚开关。
+
+        与 ``mount_devtools`` 的差别只有一处：它不需要 ``dev.json``。一个程序的
+        「我是谁」「我的规矩」不是人借出来的手 —— 没开开关也仍然是一只 agent。
+        与开发者工具一样的部分：不是程序、不进 ``capabilities()``、只在
+        ``capabilities_of(pid)`` 里出现。
+        """
+        caps, problems = self._collect_caps(mod, SELF_PID, timeout_ms, self._registry())
+        self.selftools.update(caps)
+        added = [c.wire for c in caps.values()]
+        if problems:
+            self.publish("plugin.error", pid=SELF_PID,
+                         data={"error": "；".join(problems)})
+        self.version += 1
+        return f"自我工具集 {len(added)} 项：{'、'.join(sorted(added))}"
+
     def declarations(self, pid: str | None = None) -> list[dict]:
         caps = self.capabilities() if pid is None else self.capabilities_of(pid)
         return [c.as_decl() for c in caps.values()]
@@ -1196,10 +1233,17 @@ class Runtime:
                "functions": [{"name": c.wire, "fn": c.fn,
                               "description": c.description, "parameters": c.parameters}
                              for c in self.devtools.values()]}
+        # 自我工具集同理：只为了工具卡把 self_rules 显示成「🪞 自我 · rules」。
+        mine = {"id": SELF_PID, "title": "自我", "icon": "🪞", "internal": True,
+                "description": "每个程序都有的三件自己：我是谁 / 我的规矩 / 改我的规矩",
+                "hasUi": False, "uiKind": "none", "uiName": "", "error": None,
+                "functions": [{"name": c.wire, "fn": c.fn,
+                               "description": c.description, "parameters": c.parameters}
+                              for c in self.selftools.values()]}
         with self._lock:
             bus = {"dropped": self._dropped, "subscribers": len(self._subs)}
         return {"version": self.version, "programs": progs, "devtools": dev,
-                "events": bus}
+                "selftools": mine, "events": bus}
 
     # -- 唯一执行入口 -------------------------------------------------
     def dispatch(self, pid: str, fn: str, args: dict | None, source: str = "human",
@@ -1224,6 +1268,13 @@ class Runtime:
                 # 开关关掉的那一刻就收回。光靠能力面不够：声明在**这一轮开始时**
                 # 已经发出去了，人可以在半路把它关掉，而这一轮还会继续调。
                 return self._reject(pid, fn, source, "开发者模式没有对这个程序打开", started)
+        if cap.pid == SELF_PID:                      # 自我工具集（每个程序都有）
+            who = caller if caller is not None else self.caller()
+            if not (who and who in self.plugins):
+                # 只在「某个程序自己的对话里」可用。小助理没有这一组：它的自我是
+                # workspace/prompts/assistant.md，改了影响整台机器 —— 那得由人改。
+                return self._reject(pid, fn, source, "自我工具只在程序自己的对话里可用",
+                                    started)
         err = validate(cap.parameters, args if args is not None else {})
         if err:
             # rejected 而不是 error：模型自己能改好参数再调一次
@@ -1264,6 +1315,8 @@ class Runtime:
         """找不到能力时的那句话。模型靠它决定下一步，所以别混成一句「未知」。"""
         if pid == DEV_PID:
             return f"开发者工具集里没有 {fn}"
+        if pid == SELF_PID:
+            return f"自我工具集里没有 {fn}"
         if pid in self.plugins:
             return f"插件 {pid} 没有能力 {fn}"
         prog = self.programs.get(pid)

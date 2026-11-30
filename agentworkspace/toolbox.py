@@ -12,7 +12,7 @@
 正确做法：不是给它脚手架，是给它**准确的能力面 + 看得懂的错误**。
 
 安全边界（本机单用户，只做「不该发生的事」不让它发生，不做沙箱）：
-    - 一切路径锁在 workspace 内；插件只能写 plugin.json / backend.py / ui/**
+    - 一切路径锁在 workspace 内；插件只能写 plugin.json / backend.py / agent.md / ui/**
     - **永远不许写 data/** —— 那是用户攒下来的东西，agent 改代码不许碰它
     - 跑命令限 cwd=workspace（可给子目录）、30 秒（可调 1~600）、
       超时/输出超限时**连子孙进程**一起杀，且已产出的输出一定带回来
@@ -33,7 +33,13 @@ from pathlib import Path
 
 _RT = None                                     # 由 install() 注入，函数内部用 _rt() 取
 PID_RE = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
-WRITABLE = re.compile(r"^(plugin\.json|backend\.py|ui/[A-Za-z0-9_.\-/]+)$")
+WRITABLE = re.compile(r"^(plugin\.json|backend\.py|agent\.md|ui/[A-Za-z0-9_.\-/]+)$")
+
+# ``agent.md`` 是程序的**自我规矩**：每轮被注入它自己的上下文（link._plugin_prompt），
+# 不是给人读的文档。所以有上限 —— 一份几千字的「规矩」会把它自己的提示词挤爆
+# （instructions 的协议上限是 4000 字符）。1200 是「够写清十来条业务规矩、又不至于
+# 变成一篇文章」的位置。空字符串合法：等于清空（文件还在，历史里看得见）。
+MAX_RULES = 1200
 
 
 def _install(rt) -> None:
@@ -566,7 +572,16 @@ def _commit(pid: str, files: dict, *, by: str = "agent", why: str = "") -> tuple
 
     for name in files:
         if not WRITABLE.match(name):
-            raise ValueError(f"不允许写 {name}：只接受 plugin.json、backend.py、ui/**（data/ 是用户的数据）")
+            raise ValueError(f"不允许写 {name}：只接受 plugin.json、backend.py、agent.md、"  # noqa: E501
+                             f"ui/**（data/ 是用户的数据）")
+
+    # agent.md 的长度只判**新写的**（str）：回退走 bytes，那一版当初被接受过，
+    # 现在不该因为「比现在的上限长」而退不回去 —— 否则上限就成了「历史不可回退」。
+    rules = files.get("agent.md")
+    if isinstance(rules, str) and len(rules.strip()) > MAX_RULES:
+        raise ValueError(
+            f"agent.md 太长了（{len(rules.strip())} 字符，上限 {MAX_RULES}）：它每轮都被注入"
+            f"你自己的上下文，写成文章就没人读。挑最重要的那几条留下。")
 
     # 先留一份「提交前」的（也就是后悔药）
     snap = _snapshot(pdir)

@@ -26,9 +26,11 @@ PROGRAM = {
 
 def install(rt) -> str:
     """把小助理挂上内核（调用一次，装配期）。"""
-    from . import devtools, toolbox
+    from . import devtools, selftools, toolbox
 
     toolbox._install(rt)
     devtools._install(rt)
+    selftools._install(rt)
     dev = rt.mount_devtools(devtools)          # 开发者模式借到的那双手（不属于任何程序）
-    return f"{rt.mount(toolbox, PID, program=PROGRAM)}；{dev}"
+    me = rt.mount_selftools(selftools)         # 每个程序都有的「自己」（不需要开关）
+    return f"{rt.mount(toolbox, PID, program=PROGRAM)}；{dev}；{me}"

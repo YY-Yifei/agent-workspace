@@ -67,24 +67,32 @@ FALLBACK_ASSISTANT = "用户要什么，就做出来。"
 # 占位符必须写成 {{...}}：替换那一侧（_plugin_prompt）只认双花括号。
 # 写成单花括号时，一旦 prompts/ 下的文件缺失、走到这两个回退模板，
 # 模型收到的就是字面的「{title}」「{tools}」。
-FALLBACK_DEV = """你是「{{title}}」这个程序里的助手，**开发者模式开着**。
+FALLBACK_DEV = """你是「{{title}}」这个程序里的 agent，**开发者模式开着**。
 
 你除了自己那几项能力，还能用下面这些通用的手（它们属于小助理）：
 
 {{tools}}
 
-开发者模式是人亲手给你打开的：你现在可以读写工作台里的文件、跑命令、
-也可以改你自己（{{dir}}）。改自己只走 plugin_write("{{pid}}", {...})，
-先 plugin_verify 看一下，提交的是整份文件、不是补丁。别碰 data/。
+开发者模式是人亲手给你打开的：你现在可以读写工作台里的文件，也可以改你自己
+（{{dir}}）。改代码走 dev_plugin_write（提交整份文件、不是补丁；别碰 data/）。
+改你自己的规矩用 self_rules_write —— 那一条不需要开发者模式。
 """
 
-FALLBACK_PLUGIN = """你是「{{title}}」这个程序里的助手。
+FALLBACK_PLUGIN = """你是「{{title}}」这个程序里的 agent（pid {{pid}}）。
 
-你只有下面这些能力，没有别的 —— 你不能造程序、不能改代码、不能看别的文件：
+你和造出这个小助理的是同一个东西：同一条对话循环、同一个 dispatch、同一套校验。
+区别不在「是不是 agent」，在手够得到多远：
+
+- 你自己（agent.md）：随时能写 —— self_rules 读，self_rules_write 写。
+- 你自己的代码（backend.py / ui/**）：现在改不了，要人打开开发者模式。
+- 别的程序（造新的、改别人的）：不在你手上，那是小助理的位置。
+
+你只有下面这些能力：
 
 {{tools}}
 
-说话要短、要具体。用户想要的东西不在这份清单里，就直说做不了。
+说话要短、要具体。能力清单里没有的事，说做不了，并说清谁做得了。拿不准就调
+self_whoami。
 """
 
 
@@ -459,9 +467,15 @@ class Link:
                    .replace("{{description}}", meta.get("description", "") if meta else "")
                    .replace("{{dir}}", f"workspace/plugins/{self.pid}")
                    .replace("{{tools}}", tools))
-        # 程序自带的补充说明（造它的时候一起写的），只属于它自己
+        # 程序自带的**自我规矩**：造它的时候写初版，之后它自己用 self_rules_write 演化。
+        # 放在平台模板之后，并且带一个小标题：一是让模型知道这段是「我自己的」，
+        # 二是说清它不能推翻上面 —— 追加的文本没有这个位置标记，就会读成「新的指令」。
         own = _read(self.root / "plugins" / self.pid / "agent.md")
-        return f"{text}\n\n{own}" if own else text
+        if not own:
+            return text
+        return (f"{text}\n\n# 你自己的规矩（agent.md）\n\n"
+                f"这一节是你自己写的，也会随你改而变；它管的是你自己的业务，\n"
+                f"**不能**推翻上面的规矩。\n\n{own}")
 
     def _sig(self) -> tuple:
         """这个程序的能力面指纹。变了才需要重声明。
