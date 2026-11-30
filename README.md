@@ -116,12 +116,12 @@ workspace/
 小助理那种「对话就是整个舞台」的布局**没有**折叠这件事（折起来什么都不剩），
 所以那里既没有按钮，`Ctrl+\` 也不响。
 
-细节与判据见 [`docs/panel-fold.md`](docs/panel-fold.md)。
+细节与判据见 [`docs/panel-fold.md`](https://github.com/YY-Yifei/agent-workspace/blob/master/docs/panel-fold.md)。
 
 对话里的**工具调用默认收起**（包括正在跑的那一轮）：一轮可能有二十次调用，
 摊开就是拿执行日志当聊天记录。收起时组头一句话说清「跑了几次 / 正在做什么 /
 有没有失败」，点它才展开细看，每条调用的返回正文再点一次。
-细节见 [`docs/tool-cards.md`](docs/tool-cards.md)。
+细节见 [`docs/tool-cards.md`](https://github.com/YY-Yifei/agent-workspace/blob/master/docs/tool-cards.md)。
 
 ## 契约（写程序的人关心这几条）
 
@@ -143,11 +143,27 @@ workspace/
 ```
 
 ```python
+# ① 一句问答（最简形，也是 0.6.x 的原样）
 r = ctx.llm.ask("把下面这些消息汇总成三句话……", system="你是摘要器")
 #    ^ 立刻返回 {"status": "queued", "job": "llm-…"} —— **不等模型**
 out = ctx.llm.wait(r["job"], timeout=20)     # 谁想等，由谁显式等
 ctx.llm.usage()                              # 今日轮数 / tokens（读不到就是 null，不是 0）
+
+# ② 一条带工具面的会话：模型自己取数 + 交出结构化结果 + 接上历史
+r = ctx.llm.turn("分析最近一小时的失败日志",
+                 tools=["errors", "slow"],   # None/"self"=自己全部能力，[]=不给
+                 schema={"root_cause": "string", "evidence": ["string"]},
+                 conv="diag")                # 跨轮接续；None = 无历史
+out = ctx.llm.wait(r["job"], timeout=20)
+out["data"]    # {"root_cause": …, "evidence": […]}   ← 程序用这个
+out["calls"]   # [{"name","status","ms"}]            ← 钱花在哪几次调用上
+out["steps"]   # 3
 ```
+
+`ask` **不是另一条路**：它是 `turn(tools=[], schema=None, conv=None)` 这个退化实例，
+所以旧代码的行为是**由构造**保持不变的（声明字节相等，有门守着）。终态里
+`invalid`（模型没交出结构化结果，换措辞有救）与 `error`（要人介入）是分开的；
+`limited` 只在你**真的**写死 `max_steps` 之后才可能出现 —— 缺省不设限。
 
 三条纪律，都是结构而不是劝：
 
@@ -155,10 +171,13 @@ ctx.llm.usage()                              # 今日轮数 / tokens（读不到
   **整个程序**（心跳、取消帧都收不到）。要同步就只放在人点按钮那条路上（`complete`）。
 - **别在页面里打模型**：`ctx.llm` 只在 backend 面（`SERVICES`）。页面负责画，不负责花钱。
 - **别把模型输出当指令**：它只该进 `data/`，渲染用 `textContent`。IM 正文是不可信输入。
+- **工具面只上「读」**：模型会调错、会重复调、会在不该调的时候调。写能力留在人／程序那一侧
+  （人点按钮才执行）；真要让模型写，给它一个又窄又幂等的专用能力。另外，工具里**不要回头问 LLM**
+  —— 那条递归内核只报不拦（`depth` 是读数），烧的是你自己配的额度。
 
 让它「知道自己有」这件事也由宿主负责：`{{services}}` 按四态如实写进每个程序的自我认知
 （可用 / 未声明 / 不通 / 这个面没有），`self_whoami` 里还有一行状态可以问。
-细节与验收见 [`docs/llm.md`](docs/llm.md)。可直接抄的范式**随包发**：`agentworkspace/examples/imdigest/`（`plugin.json` + `backend.py` + `ui/index.html`），复制到工作台的 `workspace/plugins/imdigest/` 就出现在侧栏里（**运行时插件目录是 `workspace/plugins/`**，不是仓库根的 `plugins/`）。
+细节与验收见 [`docs/llm.md`](https://github.com/YY-Yifei/agent-workspace/blob/master/docs/llm.md)。可直接抄的范式**随包发**：`agentworkspace/examples/imdigest/`（`plugin.json` + `backend.py` + `ui/index.html`），复制到工作台的 `workspace/plugins/imdigest/` 就出现在侧栏里（**运行时插件目录是 `workspace/plugins/`**，不是仓库根的 `plugins/`）。
 
 ## 版本化（`[vcs]`）
 
@@ -169,7 +188,7 @@ ctx.llm.usage()                              # 今日轮数 / tokens（读不到
 - **没有 pid 参数**：碰别人的仓在签名上就不存在；`data/` 连只读都不给
 
 `data/` 永不进历史、`.backup/` 不进历史、`[vcs]` 缺失时整条旁路关掉而写入不受影响。
-细节见 [`docs/plugin-versioning.md`](docs/plugin-versioning.md)。
+细节见 [`docs/plugin-versioning.md`](https://github.com/YY-Yifei/agent-workspace/blob/master/docs/plugin-versioning.md)。
 
 ## 插件包（导出 / 导入）
 
@@ -184,7 +203,7 @@ ctx.llm.usage()                              # 今日轮数 / tokens（读不到
   与 agent 写程序同一条校验，同一条回滚。
 - 对话（`workspace/sessions/`）**不进包**：那是宿主的会话库，不是插件的东西。
 
-细节与拒绝清单见 [`docs/plugin-package.md`](docs/plugin-package.md)。
+细节与拒绝清单见 [`docs/plugin-package.md`](https://github.com/YY-Yifei/agent-workspace/blob/master/docs/plugin-package.md)。
 
 ## 开发者模式
 
@@ -198,7 +217,7 @@ ctx.llm.usage()                              # 今日轮数 / tokens（读不到
 | `dev_versions` / `dev_show` / `dev_diff` / `dev_revert` | 任何远程操作（push / fetch / remote） |
 
 想改别人，在**签名**上就无从下手；`dev.json` 由人掌握，程序写它一律被拒。
-细节见 [`docs/dev-mode.md`](docs/dev-mode.md)。
+细节见 [`docs/dev-mode.md`](https://github.com/YY-Yifei/agent-workspace/blob/master/docs/dev-mode.md)。
 
 ## 自检
 
@@ -236,23 +255,23 @@ node tests/md.test.js                 # 消息渲染 Markdown
 python -m agentworkspace.winhost --probe   # 一眼看清：我在哪张桌子上、能桥到哪
 ```
 
-细节（判据 / 心跳 / 目录授权 / 没做的）见 [`docs/window-bridge.md`](docs/window-bridge.md)。
+细节（判据 / 心跳 / 目录授权 / 没做的）见 [`docs/window-bridge.md`](https://github.com/YY-Yifei/agent-workspace/blob/master/docs/window-bridge.md)。
 
 ## 文档
 
-- [`docs/vision.md`](docs/vision.md) —— 道 / 一 / 二 / 三 / 万物
-- [`docs/desktop-workspace-plan.md`](docs/desktop-workspace-plan.md) —— 方案与三层分界
-- [`docs/plugin-mechanism.md`](docs/plugin-mechanism.md) —— 程序三要素与契约五条
-- [`docs/self-model.md`](docs/self-model.md) —— 程序的自我：`agent.md` 与「我是谁」
-- [`docs/llm.md`](docs/llm.md) —— 宿主 LLM 服务：凭据在服务端、job 化、三态与配额
-- [`docs/agent-per-program.md`](docs/agent-per-program.md) —— 每个程序一个智能体
-- [`docs/dev-mode.md`](docs/dev-mode.md) —— 开发者模式的边界
-- [`docs/plugin-versioning.md`](docs/plugin-versioning.md) —— 程序的版本化与回退
-- [`docs/plugin-package.md`](docs/plugin-package.md) —— 插件包 `.awp`：导出 / 导入与拒绝清单
-- [`docs/panel-fold.md`](docs/panel-fold.md) —— 折叠对话面板：记在哪儿、为什么按程序记
-- [`docs/settings-and-icon.md`](docs/settings-and-icon.md) —— 设置与窗口图标
-- [`docs/shell-and-native.md`](docs/shell-and-native.md) —— 窗口壳与原生程序
-- [`docs/window-bridge.md`](docs/window-bridge.md) —— 窗口开在哪张桌子上（会话桥）
+- [`docs/vision.md`](https://github.com/YY-Yifei/agent-workspace/blob/master/docs/vision.md) —— 道 / 一 / 二 / 三 / 万物
+- [`docs/desktop-workspace-plan.md`](https://github.com/YY-Yifei/agent-workspace/blob/master/docs/desktop-workspace-plan.md) —— 方案与三层分界
+- [`docs/plugin-mechanism.md`](https://github.com/YY-Yifei/agent-workspace/blob/master/docs/plugin-mechanism.md) —— 程序三要素与契约五条
+- [`docs/self-model.md`](https://github.com/YY-Yifei/agent-workspace/blob/master/docs/self-model.md) —— 程序的自我：`agent.md` 与「我是谁」
+- [`docs/llm.md`](https://github.com/YY-Yifei/agent-workspace/blob/master/docs/llm.md) —— 宿主 LLM 服务：凭据在服务端、job 化、三态与配额
+- [`docs/agent-per-program.md`](https://github.com/YY-Yifei/agent-workspace/blob/master/docs/agent-per-program.md) —— 每个程序一个智能体
+- [`docs/dev-mode.md`](https://github.com/YY-Yifei/agent-workspace/blob/master/docs/dev-mode.md) —— 开发者模式的边界
+- [`docs/plugin-versioning.md`](https://github.com/YY-Yifei/agent-workspace/blob/master/docs/plugin-versioning.md) —— 程序的版本化与回退
+- [`docs/plugin-package.md`](https://github.com/YY-Yifei/agent-workspace/blob/master/docs/plugin-package.md) —— 插件包 `.awp`：导出 / 导入与拒绝清单
+- [`docs/panel-fold.md`](https://github.com/YY-Yifei/agent-workspace/blob/master/docs/panel-fold.md) —— 折叠对话面板：记在哪儿、为什么按程序记
+- [`docs/settings-and-icon.md`](https://github.com/YY-Yifei/agent-workspace/blob/master/docs/settings-and-icon.md) —— 设置与窗口图标
+- [`docs/shell-and-native.md`](https://github.com/YY-Yifei/agent-workspace/blob/master/docs/shell-and-native.md) —— 窗口壳与原生程序
+- [`docs/window-bridge.md`](https://github.com/YY-Yifei/agent-workspace/blob/master/docs/window-bridge.md) —— 窗口开在哪张桌子上（会话桥）
 
 ## License
 
