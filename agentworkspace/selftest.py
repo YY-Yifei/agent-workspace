@@ -32,6 +32,7 @@ from .server import App, serve
 WS = Path(__file__).resolve().parent.parent / "workspace"
 ok = 0
 bad = 0
+skipped = 0
 
 
 def check(name: str, cond: bool, detail: str = "") -> None:
@@ -42,6 +43,31 @@ def check(name: str, cond: bool, detail: str = "") -> None:
     else:
         bad += 1
         print(f"  !!  {name}   {detail}")
+
+
+def skip(name: str, why: str) -> None:
+    """这一条**判不了**：既不算通过、也不算失败，把原因说出来。
+
+    跳过与通过不是一回事：通过是「验过，是对的」，跳过是「这份安装里没有可判的
+    东西」。两者混成一件事，用户看到的绿就有一半是假的 —— 所以跳过单独计数，
+    并且出现在结尾那行摘要里。
+    """
+    global skipped
+    skipped += 1
+    print(f"  --  {name}   （跳过：{why}）", flush=True)
+
+
+def web_local_refs(webdir: Path) -> list[str]:
+    """``index.html`` 引的**本地**静态资源，映射成 ``web/`` 下的文件名。
+
+    只认 ``/名字.ext`` 与 ``/web/名字.ext`` 这两种简单形态（名字里不含变量）：
+    模板串里 ``/plugin/<pid>/`` 那种不是静态资源，跟着判会得到一条假红。
+    """
+    idx = webdir / "index.html"
+    if not idx.is_file():
+        return []
+    pat = re.compile(r'(?:src|href)="/(?:web/)?([A-Za-z0-9_.-]+\.(?:js|css|html|ico))"')
+    return sorted(set(pat.findall(idx.read_text(encoding="utf-8"))))
 
 
 def get(base: str, path: str) -> tuple[int, bytes, dict]:
@@ -519,9 +545,17 @@ def _run() -> int:
     a_names = [t.declaration.name for t in a_l._tools()]
     check("小助理的声明里有手与提交能力",
           "assistant_plugin_write" in a_names and "assistant_shell" in a_names, str(a_names))
-    check("小助理的指令讲的是「怎么造程序」",
-          "插件契约" in a_l.instructions() and "单独" in a_l.instructions(),
-          a_l.instructions()[:80])
+    _amd = WS / "prompts" / "assistant.md"
+    _stub = _amd.is_file() and _amd.read_text(encoding="utf-8") == fixtures.STUB_ASSISTANT
+    if _stub:
+        # 从 wheel 装的包旁边没有 workspace/，fixtures 只能给桩提示词。
+        # 拿桩去判「小助理会不会造程序」= 判一份产品里不存在的东西 = 假红。
+        skip("小助理的指令讲的是「怎么造程序」",
+             "装好的包里没有 workspace/prompts/assistant.md（工作台是用户数据，不随包走）")
+    else:
+        check("小助理的指令讲的是「怎么造程序」",
+              "插件契约" in a_l.instructions() and "单独" in a_l.instructions(),
+              a_l.instructions()[:80])
 
     print("[10b] 提示词长度：协议的硬约束（>=4096 字符整轮失败）")
     from .link import FALLBACK_ASSISTANT, MAX_INSTRUCTIONS, clip_instructions
@@ -660,7 +694,7 @@ def _run() -> int:
           str(sorted(rt.devtools["plugin_write"].parameters.get("properties", {}))))
     other = next((k for k in rt.plugins if k != pid), None)
     if other is None:
-        print("  --  跳过「别人的隔离没有被连带打开」：工作台里没有第二个程序", flush=True)
+        skip("别人的隔离没有被连带打开", "工作台里没有第二个程序")
     else:
         check("别人的隔离没有被连带打开",
               not any(w.startswith(("assistant_", "dev_")) for w in rt.capabilities_of(other)),
@@ -763,7 +797,7 @@ def _run() -> int:
           f"{res.status}: {(res.text or '')[:60]}")
 
     if not _pv_ok:
-        print(f"  --  跳过版本化断言：{_pv_why}", flush=True)
+        skip("版本化断言", _pv_why)
     else:
         # 上面那次写的是**原样回写**的 plugin.json：内容没变 → 空提交 → 不建版。
         # 那是正确行为（[13b] 专门断言了它），不是版本化没生效 ——
@@ -842,7 +876,7 @@ def _run() -> int:
 
     print("[13b] 版本化本身：就地 .git、白名单、按字节回读")
     if not _pv_ok:
-        print(f"  --  跳过：{_pv_why}", flush=True)
+        skip("[13b] 版本化那一段", _pv_why)
     else:
         import tempfile as _tf
 
@@ -1064,20 +1098,34 @@ def _run() -> int:
           not re.search(r"\bon[a-z]{3,}\s*=", code_only, re.I), "")
 
     pp = Path(__file__).resolve().parent.parent / "pyproject.toml"
-    check("web/*.js 与 web/*.css 都进了 package-data（漏了就是装完 404 / 样式全丢）",
-          pp.is_file() and all(k in pp.read_text(encoding="utf-8")
-                               for k in ("web/*.js", "web/*.css")), str(pp))
+    webdir = Path(__file__).resolve().parent / "web"
+    # 「装完 404 / 样式全丢」是**用户看得见**的那件事，两种安装形态各有各的判据：
+    #   源码树里   → pyproject 的 package-data（打包那一刻的真源）；
+    #   装好的包里 → index.html 引的本地资源在不在盘上（404 的真正原因）。
+    # 原来只判前一种，于是从 wheel 装的包跑自检会拿到一条**假红**：它判的是一个
+    # 这份安装里根本不该存在的文件。假红与假绿一样坏 —— 都会教人别信门。
+    if pp.is_file():
+        check("web/*.js 与 web/*.css 都进了 package-data（漏了就是装完 404 / 样式全丢）",
+              all(k in pp.read_text(encoding="utf-8")
+                  for k in ("web/*.js", "web/*.css")), str(pp))
+    else:
+        _missing = [n for n in web_local_refs(webdir) if not (webdir / n).is_file()]
+        check("index.html 引的本地资源都在盘上（装完 404 / 样式全丢的直接判据）",
+              not _missing, f"缺了 {_missing}")
     # 第二份清单：package-data 决定 **wheel** 里有什么，MANIFEST.in 决定 **sdist** 里
     # 有什么。同一件事写两遍，就必然走岔（发布前实测：css 只在其中一份里，靠的是
     # setuptools「顺手把 package_data 塞进 sdist」这个隐含行为）。所以这里不手写清单，
     # 拿 web/ 目录里**真实存在的扩展名**去比对 —— 少一个就是少一个。
-    webdir = Path(__file__).resolve().parent / "web"
     exts = sorted({x.suffix for x in webdir.iterdir() if x.is_file()})
     mfp = Path(__file__).resolve().parent.parent / "MANIFEST.in"
-    mtx = mfp.read_text(encoding="utf-8") if mfp.is_file() else ""
-    miss = [e for e in exts if f"web/*{e}" not in mtx]
-    check("MANIFEST.in 覆盖 web/ 里每一种扩展名（源码包少一个文件 = 从源码装的人样式全丢）",
-          not miss, f"漏了 {miss}；web/ 里有 {exts}")
+    if mfp.is_file():
+        mtx = mfp.read_text(encoding="utf-8")
+        miss = [e for e in exts if f"web/*{e}" not in mtx]
+        check("MANIFEST.in 覆盖 web/ 里每一种扩展名（源码包少一个文件 = 从源码装的人样式全丢）",
+              not miss, f"漏了 {miss}；web/ 里有 {exts}")
+    else:                                   # sdist 的事：装好的 wheel 里没有这份清单
+        skip("MANIFEST.in 覆盖 web/ 里每一种扩展名",
+             "MANIFEST.in 只在源码树里（它管 sdist，装好的 wheel 里没有它）")
 
     # ── 滚动条。这一块在第十轮之前是**零命中**：跑的一直是系统默认那条
     # （17px 宽、浅灰凹槽、两头各一个箭头），背景却是 #0e1013 —— 它比页面上
@@ -1408,8 +1456,12 @@ def _run() -> int:
     # 也照样绿。锚到 return 上。
     check("服务端契约不变（第二条仍回「上一轮还没结束」，界面负责让它不发生）",
           'return "上一轮还没结束"' in ljsrc, "")
-    check("turn.js 也在 package-data 里（web/*.js 那条覆盖它）",
-          pp.is_file() and "web/*.js" in pp.read_text(encoding="utf-8"), "")
+    if pp.is_file():
+        check("turn.js 也在 package-data 里（web/*.js 那条覆盖它）",
+              "web/*.js" in pp.read_text(encoding="utf-8"), "")
+    else:                                   # 同一条事的等价判据：它真的在盘上
+        check("turn.js 装进包里了（web/*.js 在 wheel 里的等价事实）",
+              (Path(__file__).resolve().parent / "web" / "turn.js").is_file(), "")
 
     # ── ocr 第一轮评审（14 条）。这一节守的是「评审修完又长回去」。
     # 每条都锚到**语义特征**而不是位置：位置会漂，语义不会。
@@ -4231,10 +4283,41 @@ def _run() -> int:
         except (OSError, subprocess.TimeoutExpired) as exc:
             check("真窗口 e2e（AW_WINDOW_E2E=1）", False, f"{type(exc).__name__}: {exc}")
     else:
-        print("  --  真窗口 e2e 跳过（要真桌面；AW_WINDOW_E2E=1 打开，"
-              "或直接跑 python tests/e2e_winhost.py）")
+        skip("真窗口 e2e", "要真桌面；AW_WINDOW_E2E=1 打开，或直接跑 "
+                           "python tests/e2e_winhost.py")
 
-    print(f"\n{'全绿' if bad == 0 else '有失败'}：{ok} 通过 / {bad} 失败")
+    print("[57a] 自检自己的诚实性：跳过不许冒充通过，假红不许上桌")
+    import contextlib
+    import io
+
+    _ok0, _bad0, _sk0 = ok, bad, skipped
+    _buf = io.StringIO()
+    with contextlib.redirect_stdout(_buf):
+        skip("（探针）", "只用来量 skip() 做了什么")
+    _said = _buf.getvalue()
+    check("skip() 只加「跳过」、不动 ok/bad，并且把原因写出来",
+          (ok, bad) == (_ok0, _bad0) and skipped == _sk0 + 1 and "只用来量" in _said,
+          f"ok+{ok - _ok0} bad+{bad - _bad0} skip+{skipped - _sk0} out={_said[:40]!r}")
+    globals()["skipped"] = _sk0     # 探针借走的那一格还回去：它不是真正的跳过
+    # （不能写成 skipped = _sk0：那会让 skipped 在整个 _run() 里变成局部变量，
+    #   上面那行读取直接 UnboundLocalError。ok/bad 只由 check() 的 global 改。）
+
+    _w = Path(__file__).resolve().parent / "web"
+    check("web 引用解析得到 index.html 引的那几样（aw.css / turn.js / md.js）",
+          {"aw.css", "turn.js", "md.js"} <= set(web_local_refs(_w)),
+          str(web_local_refs(_w)))
+    _box = Path(tempfile.mkdtemp(prefix="aw-webrefs-"))
+    try:
+        shutil.copytree(_w, _box / "web")
+        (_box / "web" / "turn.js").unlink()
+        _gone = [n for n in web_local_refs(_box / "web") if not (_box / "web" / n).is_file()]
+        check("少一个文件就报得出是哪一个（「装完 404」那条门真有牙）",
+              _gone == ["turn.js"], str(_gone))
+    finally:
+        shutil.rmtree(_box, ignore_errors=True)
+
+    _tail = f"，{skipped} 跳过（判不了，不是通过）" if skipped else ""
+    print(f"\n{'全绿' if bad == 0 else '有失败'}：{ok} 通过 / {bad} 失败{_tail}")
     return 0 if bad == 0 else 1
 
 

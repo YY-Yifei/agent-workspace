@@ -15,6 +15,11 @@ import json
 import shutil
 from pathlib import Path
 
+# 装好的包里没有 ``workspace/``（工作台是用户数据，不随包走），所以这里要兜一份
+# **桩**提示词：桩只保证「有个合法文件」，它**不代表**产品的工作台提示词。
+# selftest 靠这个常量认出「桩生效 → 这一条判不了」，而不是把桩当成产品的话判红。
+STUB_ASSISTANT = "# 你是谁\n\n你是小助理。\n"
+
 POMO_BACKEND = '''"""番茄钟 —— selftest 用的最小 fixture（4 个公开能力 + 1 个私有辅助）。"""
 
 from __future__ import annotations
@@ -120,8 +125,7 @@ def build(tmp: Path, src: Path | None = None) -> Path:
         dst.mkdir(parents=True, exist_ok=True)
     (dst / "prompts").mkdir(parents=True, exist_ok=True)
     if not (dst / "prompts" / "assistant.md").is_file():
-        (dst / "prompts" / "assistant.md").write_text(
-            "# 你是谁\n\n你是小助理。\n", encoding="utf-8")
+        (dst / "prompts" / "assistant.md").write_text(STUB_ASSISTANT, encoding="utf-8")
 
     for pid, meta, backend in (
         ("pomodoro", {"id": "pomodoro", "title": "番茄钟",
