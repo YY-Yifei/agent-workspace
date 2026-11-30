@@ -15,6 +15,11 @@
 /notes/
 /prompts/
 /sessions/
+# LLM 服务把用量账本落在 cwd（`llm-usage.json`），和 config.json 一样是运行时状态
+/llm-usage.json
+# 开发/调试缓存与 `> $null` 在 Windows 上留下的字面文件
+/.dev-cache/
+/$null
 
 # 原型目录：proto/ 是当初试探协议用的草稿 + 一个样例程序及其 data/，不是内核
 /proto/
@@ -22,6 +27,9 @@
 # 这台机器自己的东西
 /.tmp/
 /.openthree/
+# `_tmp/` 是每轮的草稿（补丁脚本 / 探针 / 构建产物）。曾经有 13 个文件被提交进库，
+# 于是 `git status` 永远脏着两块不相干的改动 —— 草稿留在磁盘，不进版本库。
+/_tmp/
 
 # ── 凭据：任何形态都不许入库 ─────────────────────────
 .env
