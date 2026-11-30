@@ -935,6 +935,47 @@ def _run() -> int:
     check("只有对话的程序没有抓手（否则是一根拖不动的缝）",
           "const gutter = solo ? '' :" in html, "")
 
+    print("[14b] 折叠对话面板 —— 折得起来、回得去、按程序记住")
+    check("折叠按钮与「返程票」都在（折了就回得来）",
+          'id="foldbtn"' in html and 'id="chattab"' in html, "")
+    check("折叠按钮指着它折叠的那一块（aria-controls + aria-expanded）",
+          'aria-controls="chatpane"' in html and 'id="chatpane"' in html
+          and 'aria-expanded="true"' in html, "")
+    # 这条是第51轮 f44b012 的账：`.chat{display:flex}` 是作者样式，
+    # UA 的 `[hidden]{display:none}` 永远赢不了它 —— 所以折叠不许指望 hidden 属性。
+    check("折叠靠**类**表达，不靠 hidden 属性（作者样式永远赢过 UA 的 [hidden]）",
+          ".split.folded .chat{display:none}" in html
+          and not re.search(r"chatpane[^\n]{0,40}\.hidden\s*=", html), "")
+    check("折起来时中缝一起收（没有可拖的东西）",
+          ".split.folded .gutter{display:none}" in html, "")
+    check("竖窄条平时 display:none（不占位，也不进 Tab 序列）",
+          ".chattab{display:none}" in html and ".split.folded .chattab{display:flex" in html, "")
+    check("折叠状态按程序落在 localStorage（ws.chatfold.<pid>）",
+          "ws.chatfold" in html
+          and "localStorage.setItem(`${FOLD_KEY}.${pid}`" in html
+          and "localStorage.getItem(`${FOLD_KEY}.${pid}`)" in html, "")
+    check("重绘之后状态从存储里重建（不读 DOM —— 读 DOM 就是刷新后忘了）",
+          "function wireFold" in html and "if (foldSaved(S.pid))" in html
+          and "  wireFold();" in html, "")
+    check("只有对话的布局（solo）没有折叠这件事（返回 null，不是 false）",
+          "const tab = solo ? '' :" in html
+          and "classList.contains('solo')) return null" in html, "")
+    check("窗口缩放不把折叠态弄开（复算跳过折叠）",
+          "if (sp && !sp.classList.contains('folded'))" in html, "")
+    check("折叠只有一个入口（两处按钮都调 setFold，不各写一套翻转）",
+          html.count("classList.toggle('folded'") == 1
+          and "if (b) b.onclick = () => setFold(S.pid, true);" in html
+          and "if (t) t.onclick = () => setFold(S.pid, false);" in html, "")
+    check("快捷键按 code 认（键盘布局不同，key 会变成别的字符）",
+          "e.code !== 'Backslash'" in html, "")
+    _i, _j = html.find("function setFold"), html.find("function wireFold")
+    _fs = html[_i:_j] if 0 <= _i < _j else ""
+    check("折叠不碰宽度变量（--chatw 只有一个主人）",
+          "--chatw" not in _fs and len(_fs) > 200, f"setFold 体 {len(_fs)} 字符")
+    check("折起来时把焦点挪出被藏起来的子树（否则 Tab 从看不见的地方走）",
+          "if (on && inChat)" in _fs and "activeElement.id === 'chattab'" in _fs,
+          f"setFold 体 {len(_fs)} 字符")
+
     print("[15] 智能体对话渲染 Markdown —— 分流、安全、打包三处都得在")
     mdpath = Path(__file__).resolve().parent / "web" / "md.js"
     mdsrc = mdpath.read_text(encoding="utf-8") if mdpath.is_file() else ""

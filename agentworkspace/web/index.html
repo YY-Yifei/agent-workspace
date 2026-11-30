@@ -110,6 +110,26 @@
   .chat{flex:0 0 var(--chatw,380px);width:var(--chatw,380px);min-width:280px;
     max-width:calc(100% - 240px);display:flex;flex-direction:column;background:var(--bg)}
   .solo .chat{flex:1 1 auto;width:auto;max-width:none}
+  /* 折叠：人想把程序页面看全，对话就该让开 —— 但必须**让得回来**。
+     用**类**表达折叠，不用 hidden 属性：`.chat{display:flex}` 是作者样式，
+     UA 的 `[hidden]{display:none}` 永远赢不了它（第51轮 f44b012 真踩过的账）。
+     折起来连中缝一起收：没有可拖的东西，一条 6px 的抓手只是「点了没反应」。 */
+  .split.folded .chat{display:none}
+  .split.folded .gutter{display:none}
+  /* 折起来之后右边留一条 30px 的竖边，点它展开。
+     没有这一条，折叠就是「点一下，对话永远消失」。
+     平时 display:none —— 它既不该被看见，也不该占 Tab 序列（这一条正好两样都不占）。 */
+  .chattab{display:none}
+  .split.folded .chattab{display:flex;flex-direction:column;align-items:center;
+    justify-content:center;gap:6px;flex:0 0 30px;width:30px;padding:0;
+    border:0;border-left:1px solid var(--line);background:var(--panel);
+    color:var(--dim);font:inherit;font-size:12px;cursor:pointer;transition:background .12s}
+  .split.folded .chattab:hover,.split.folded .chattab:focus-visible{
+    background:var(--bubble);color:var(--ink)}
+  .chattab b{font-size:13px;line-height:1;font-weight:400}
+  /* 竖排中文：writing-mode 让「对话」两个字站着 —— 同样两个字，横排要 34px 宽，
+     竖排只要 12px。窄条上宽度就是一切。 */
+  .chattab span{writing-mode:vertical-rl;text-orientation:upright;letter-spacing:3px}
   /* 中缝：6px 的抓手。宽度谁说了算，人自己定 —— 不是我们替他挑一个比例 */
   .gutter{flex:0 0 6px;cursor:col-resize;background:transparent;position:relative;outline:none}
   .gutter::before{content:"";position:absolute;inset:0 2px;background:var(--line);
@@ -673,13 +693,21 @@ function paintStage(force) {
   const gutter = solo ? '' : `<div class="gutter" id="gutter" role="separator"
       aria-orientation="vertical" tabindex="0"
       title="拖动调整宽度（双击复位，←/→ 微调）"></div>`;
+  /* 折起来之后的返程票。与 header 里那枚按钮是**同一个开关的两面** ——
+     所以两处都只调 setFold，不各写一套状态翻转。 */
+  const tab = solo ? '' : `<button type="button" class="chattab" id="chattab"
+      aria-label="展开对话面板" title="展开对话面板（Ctrl+\\）"
+      ><b aria-hidden="true">\u2039</b><span>对话</span></button>`;
   stage.innerHTML = `<div class="split${solo ? ' solo' : ''}">${pane}${gutter}
-    <aside class="chat">
+    <aside class="chat" id="chatpane">
       <header>${esc(p.icon || '')}<b>${esc(p.title)}</b><span>${esc(p.description || '')}</span>
         <button type="button" class="vbtn" id="newbtn"
                 title="新建会话（直接开，不用先打开会话面板）" aria-label="新建会话">＋</button>
         <button type="button" class="vbtn" id="sessbtn" title="会话：新建 / 切换 / 改名 / 删除">会话</button>
         ${p.id === 'assistant' ? '' : `<label class="dev${p.dev ? ' on' : ''}" title="打开后它能读写工作台里的文件、改自己的代码（碰不到别的程序）"><input type="checkbox" id="devsw"${p.dev ? ' checked' : ''}><i></i>开发者</label><button type="button" class="vbtn" id="verbtn" title="看这个程序的版本历史 / 退回去">版本</button>`}
+        ${solo ? '' : `<button type="button" class="vbtn" id="foldbtn"
+                title="收起对话面板（Ctrl+\\）" aria-label="收起对话面板"
+                aria-expanded="true" aria-controls="chatpane">»</button>`}
       </header>
       <div id="thread"></div>
       <form class="composer" id="composer">
@@ -691,12 +719,13 @@ function paintStage(force) {
         </div>
         <input type="file" id="pickf" accept="image/*" multiple hidden>
       </form>
-    </aside></div>`;
+    </aside>${tab}</div>`;
   wireComposer();
   wireDev();
   wireVersions();
   wireSessions();
   wireGutter();
+  wireFold();
   if (p.uiKind === 'native') {
     $('#natbtn').onclick = () => toggleNative(p.id, (S.native[p.id] || {}).status === 'running');
   }
@@ -1101,6 +1130,66 @@ function wireGutter() {
     e.preventDefault();
     put((cur || chatW(pid)) + (e.key === 'ArrowLeft' ? 24 : -24), true);
   });
+}
+
+/* ------------------------------------------------------------ 折叠
+   折叠状态落在 localStorage，与宽度同一个位置、同一条理由（见上面那段）：
+   「这个程序的页面要多大」是他的东西，按 pid 分开记 —— 在 A 里收起对话看图表，
+   切到 B 接着聊，不该被 A 的选择连坐。
+
+   判据（比较过的三条路）：
+     ① 全局一个开关 —— 折了 A，B 也跟着折。程序之间互相连坐，拒绝。
+     ② 落进服务端 settings（像主题那样）—— 主题是「这台机器长什么样」，
+        一个开关；而折叠是「每个程序各自的版式」，要落就得落一张 pid→bool 表。
+        宽度就是这么想的，也就这么留在了这里：两处各写一套，迟早走岔。
+     ③ 按 pid 记在 localStorage —— 与宽度同源。选它。
+       代价说清楚：换端口（--port 0）或换浏览器 profile 就读不回来了；
+       那是宽度的既有代价，不是这一轮新添的。 */
+
+const FOLD_KEY = 'ws.chatfold';
+
+function foldSaved(pid) {
+  try { return localStorage.getItem(`${FOLD_KEY}.${pid}`) === '1'; } catch (e) { return false; }
+}
+
+/* 折叠要同时动三样东西，所以只有这一处入口：
+   ① 类（谁看得见）② aria-expanded（读屏与自查）③ 存储（下次还记得）。
+   返回「现在折着吗」；在没有两栏布局（solo：对话就是整个舞台）时返回 null ——
+   那不是「没折」，是**没有这件事**，两者不该长得一样。 */
+function setFold(pid, on) {
+  const split = $('.split');
+  if (!split || split.classList.contains('solo')) return null;
+  const chat = $('#chatpane');
+  // 先看焦点在不在要收起来的那棵子树里，再动手 —— 收完就看不见它了
+  const inChat = !!(chat && chat.contains(document.activeElement));
+  split.classList.toggle('folded', !!on);
+  const b = $('#foldbtn');
+  if (b) b.setAttribute('aria-expanded', on ? 'false' : 'true');
+  try {
+    localStorage.setItem(`${FOLD_KEY}.${pid}`, on ? '1' : '0');
+  } catch (e) { /* 存不上就算了：这一次照样折得起来，只是下次不记得 */ }
+  /* 焦点不许留在被 display:none 的子树里：它还在焦点上、却不在眼前 ——
+     Tab 会从看不见的地方继续往下走，症状是「键盘失灵」。 */
+  if (on && inChat) { const t = $('#chattab'); if (t) t.focus(); }
+  else if (!on && document.activeElement && document.activeElement.id === 'chattab') {
+    if (b) b.focus();
+  }
+  return !!on;
+}
+
+function wireFold() {
+  const split = $('.split');
+  if (!split || split.classList.contains('solo')) return;
+  const b = $('#foldbtn'), t = $('#chattab');
+  if (b) b.onclick = () => setFold(S.pid, true);
+  if (t) t.onclick = () => setFold(S.pid, false);
+  /* 每次重绘都是**新的一棵子树**（paintStage 整段 innerHTML）：状态从存储里
+     再贴一次，不从 DOM 上读。读 DOM 就等于「刷新 / 切程序之后忘了」——
+     而那正是这一轮要解决的事。 */
+  if (foldSaved(S.pid)) {
+    split.classList.add('folded');
+    if (b) b.setAttribute('aria-expanded', 'false');
+  }
 }
 
 const ph = (p) => p.id === 'assistant'
@@ -2327,7 +2416,21 @@ function select(pid) {
 $('#stage').addEventListener('click', onThreadClick);
 window.addEventListener('resize', () => {
   const sp = $('.split');
-  if (sp) sp.style.setProperty('--chatw', clampChatW(chatW(S.pid), sp.clientWidth) + 'px');
+  // 折着的时候不算宽度：算出来也没人看得见，而写进 --chatw 的那一版会在展开
+  // 的瞬间生效 —— 人会看到一场「先跳一下再回来」。
+  if (sp && !sp.classList.contains('folded'))
+    sp.style.setProperty('--chatw', clampChatW(chatW(S.pid), sp.clientWidth) + 'px');
+});
+
+/* 折叠的键盘路：Ctrl+\（按 code 认 —— 键盘布局不同的人，key 会变成别的字符）。
+   小助理那种「对话就是整个舞台」的布局没有折叠这件事，按下不响。 */
+document.addEventListener('keydown', (e) => {
+  if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return;
+  if (e.code !== 'Backslash' && e.key !== '\\') return;
+  const sp = $('.split');
+  if (!sp || sp.classList.contains('solo')) return;
+  e.preventDefault();
+  setFold(S.pid, !sp.classList.contains('folded'));
 });
 
 (async function boot() {

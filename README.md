@@ -101,6 +101,22 @@ workspace/
 内核**没有任何内置的领域能力**：番茄钟、日记、记账都是工作台里长出来的程序，
 所以它们**不在这个仓库里** —— 这里只有内核。
 
+## 两栏：程序页 + 对话
+
+有页面的程序，舞台是**两栏**：左边程序页、右边对话。对话面板可以**折起来**：
+
+- header 最右的 `»` 折起来，右侧留下一条 30px 竖边（`‹` + 竖排「对话」）点它展开，
+  `Ctrl+\` 是同一个开关的键盘路；
+- **按程序记**（`localStorage` 的 `ws.chatfold.<pid>`，与面板宽度同源）：
+  在 A 里折起来看图表，切到 B 接着聊，不会被 A 的选择连坐；
+- 桌面壳里**关掉进程再开还记得** —— 它用的是固定 profile（`workspace/.shell`），
+  不是临时目录。这一条是真窗口验出来的，不是推理出来的。
+
+小助理那种「对话就是整个舞台」的布局**没有**折叠这件事（折起来什么都不剩），
+所以那里既没有按钮，`Ctrl+\` 也不响。
+
+细节与判据见 [`docs/panel-fold.md`](docs/panel-fold.md)。
+
 ## 契约（写程序的人关心这几条）
 
 1. 公开函数 = 能力；`_` 前缀 = 私有；wire name = `<pid>_<fn>`
@@ -192,6 +208,7 @@ python -m agentworkspace.winhost --probe   # 一眼看清：我在哪张桌子�
 - [`docs/dev-mode.md`](docs/dev-mode.md) —— 开发者模式的边界
 - [`docs/plugin-versioning.md`](docs/plugin-versioning.md) —— 程序的版本化与回退
 - [`docs/plugin-package.md`](docs/plugin-package.md) —— 插件包 `.awp`：导出 / 导入与拒绝清单
+- [`docs/panel-fold.md`](docs/panel-fold.md) —— 折叠对话面板：记在哪儿、为什么按程序记
 - [`docs/settings-and-icon.md`](docs/settings-and-icon.md) —— 设置与窗口图标
 - [`docs/shell-and-native.md`](docs/shell-and-native.md) —— 窗口壳与原生程序
 - [`docs/window-bridge.md`](docs/window-bridge.md) —— 窗口开在哪张桌子上（会话桥）
