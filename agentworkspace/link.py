@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import threading
 import time
 from pathlib import Path
@@ -30,6 +31,28 @@ from aaas import Part
 from . import bridge, media, sessions
 from .settings import DEFAULT_URL as _DEFAULT_URL
 from .kernel import Runtime, doc_of, services_of
+
+
+def _raw_error(exc: BaseException) -> Any:
+    """错误**原样透传**：协议对象给 wire 形状，别的异常给 ``repr``。
+
+    为什么是 ``repr`` 而不是 ``f"{type(exc).__name__}: {exc}"``：后者是我们拼的
+    一句话；``repr`` 是 Python 自己造的串 —— 空消息的异常（``ConnectionResetError()``）
+    也不会在屏幕上显示成一片空白。
+    """
+    wire = getattr(exc, "to_wire", None)
+    if callable(wire):
+        try:
+            return wire()
+        except Exception:
+            pass
+    return repr(exc)
+
+
+def _raw_error_text(exc: BaseException) -> str:
+    """同上，但**一定是文本**（``self.error`` 是给人读的一行）。"""
+    raw = _raw_error(exc)
+    return raw if isinstance(raw, str) else json.dumps(raw, ensure_ascii=False)
 
 
 def _image_parts(images) -> tuple:
@@ -656,8 +679,8 @@ class Link:
         # 会在注册线程里同步执行回调，而注册那段正在 with self._send_lock 里 ——
         # 非重入锁 → 那个线程（HTTP handler）永久阻塞。bool 赋值本身就够用了。
         self._busy = False
-        self.error = f"{type(exc).__name__}: {exc}"
-        self._emit("turn.failed", {"error": self.error})
+        self.error = _raw_error_text(exc)
+        self._emit("turn.failed", {"error": _raw_error(exc)})
 
     def _new_caps(self) -> list[str]:
         """本轮内**这个程序**新出现的能力。
@@ -711,7 +734,7 @@ class Link:
             turn = await self._caller.send(msg, instructions=self._instructions_now(),
                                            history=base)
         except Exception as exc:
-            self._emit("turn.failed", {"error": f"{type(exc).__name__}: {exc}"})
+            self._emit("turn.failed", {"error": _raw_error(exc)})
             return None
         self._turn = turn
         # 轮号：这一轮之后可能被撤回，撤的是「这一轮」，所以必须有个名字。
@@ -747,7 +770,7 @@ class Link:
                 elif kind == "message.completed":
                     pass
         except Exception as exc:
-            self._emit("turn.failed", {"error": f"{type(exc).__name__}: {exc}"})
+            self._emit("turn.failed", {"error": _raw_error(exc)})
         final = await turn.end()
         text_out = "".join(parts) or turn.text
         self._record_agent(text_out, turn=tid)

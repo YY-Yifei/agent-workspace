@@ -204,6 +204,23 @@ def depth_of(pid: str) -> int:
         return _DEPTH.get(pid, 0)
 
 
+def _raw_error(err: Any) -> str | None:
+    """错误**原样透传**成文本：有 wire 形状就给 wire，没有就给它的 ``str``。
+
+    只做序列化，不做取舍 —— 少一个字段，读的人就少一条能据以行动的事实。
+    ``None`` 原样是 ``None``（「没有错误对象」与「错误对象是空的」不是一回事）。
+    """
+    if err is None:
+        return None
+    wire = getattr(err, "to_wire", None)
+    if callable(wire):
+        try:
+            return json.dumps(wire(), ensure_ascii=False)
+        except Exception:                      # 序列化不了就退回 str，别把错误吞掉
+            pass
+    return str(err)
+
+
 def _int_cfg(rt, pid: str, key: str) -> int | None:
     """读一个整数型配置。**没写 = None = 不设限。**
 
@@ -1226,12 +1243,11 @@ class Service:
             self._finish(job, "cancelled", text=turn.text or "",
                          reason="这一轮被取消了", note=note)
         else:
-            err = getattr(final, "error", None)
-            why = "；".join(x for x in (
-                getattr(err, "reason", None), getattr(err, "message", None)) if x)
+            # 原样透传：协议给什么就写什么 —— 不挑字段、不拼句子、不加前缀。
+            # 以前这里拼成「模型返回失败：{reason}；{message}」，`detail` 与
+            # `retryable` 当场丢掉；而「该不该重试」恰好只写在 `retryable` 里。
             self._finish(job, "error",
-                         reason=(f"模型返回失败：{why}" if why else "模型返回失败（没给原因）"),
-                         note=note)
+                         reason=_raw_error(getattr(final, "error", None)), note=note)
 
     def _remember(self, job: Job, text: str) -> None:
         """命中缓存的判据：同样的 pid + 工具面 + system + prompt。10 分钟算同一次。

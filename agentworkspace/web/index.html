@@ -1932,12 +1932,15 @@ async function toggleNative(pid, running) {
 }
 
 /* ------------------------------------------------------------------ 事件 */
-/* aaas 的 error 转成一句话：它可能是 wire 字典（{code, message}），也可能直接是串。
-   `text: ${d.error}` 那种写法在字典上会渲染成 [object Object] —— 等于没给原因。 */
-function errText(e) {
-  if (!e) return '未知原因';
+/* 错误**原样透传**：协议给什么就显示什么 —— 不挑字段、不拼接、不改写。
+   只做一件事：序列化成文本（屏幕是文本）。
+   以前这里是 `e.message || e.code`：`data.reason` / `retryable` / `detail` 全丢，
+   过载与限流在屏幕上长得一模一样 —— 而处理方式恰好相反（一个该重试，一个不该）。
+   `text: ${d.error}` 那种写法在字典上会渲染成 [object Object]，同样等于没给原因。 */
+function errRaw(e) {
+  if (e === null || e === undefined) return '(null)';
   if (typeof e === 'string') return e;
-  return e.message || e.code || JSON.stringify(e);
+  try { return JSON.stringify(e, null, 2); } catch (_) { return String(e); }
 }
 
 function on(ev) {
@@ -2022,7 +2025,7 @@ function on(ev) {
         dropEmpty(pid, m);
         if (failed) {
           push(pid, { role: 'it', note: true, tools: [],
-                      text: `这一轮没能完成（${st}）：${errText(d.error)}` });
+                      text: `这一轮没能完成（${st}）\n${errRaw(d.error)}` });
         }
       }
       break;
@@ -2031,7 +2034,10 @@ function on(ev) {
       setPhase(pid, 'terminal');
       dropEmpty(pid, (S.cur[pid] != null) ? msgs(pid)[S.cur[pid]] : null);
       S.cur[pid] = null;                  // 这一轮结束了：下一轮的 delta 不许落进旧气泡
-      push(pid, { role: 'it', text: `出错了：${errText(d.error)}`, tools: [] });
+      // note: true 是**原样**的一部分：md 渲染会把 JSON 里的 * _ # 吃掉，
+      // 而 note 走 esc + pre-wrap —— 屏幕上那串就是协议给的那串。
+      push(pid, { role: 'it', note: true, tools: [],
+                  text: `出错了\n${errRaw(d.error)}` });
       break;
     case 'turn.cancel_ack':
       break;                              // 受理回执：界面已经在「正在停止…」了

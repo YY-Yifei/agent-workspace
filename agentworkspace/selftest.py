@@ -1092,6 +1092,69 @@ def _run() -> int:
           "if (on && inChat)" in _fs and "activeElement.id === 'chattab'" in _fs,
           f"setFold 体 {len(_fs)} 字符")
 
+    print("[14c] 模型层错误**原样透传** —— 不挑字段、不拼接、不改写")
+    # 判据：错误从产生它的那一层到屏幕，只允许一件事 —— 序列化成文本。
+    # 以前 errText 写 `e.message || e.code`：data.reason / retryable / detail 全丢，
+    # 过载与限流在屏幕上长得一模一样，而处理方式恰好相反（一个该重试，一个不该）。
+    # 只读**函数体**，不读全文：注释里叙述历史（「以前是 e.message || e.code」）
+    # 是应该留着的，全文子串匹配会把历史当成实现 —— 第65轮 [4c] 就是这么红的。
+    _i = html.find("function errRaw(e) {")
+    _j = html.find("\n}", _i)
+    _fn = html[_i:_j + 2] if 0 <= _i < _j else ""
+    check("界面不再挑字段（errRaw 函数体里没有 e.message / e.code）",
+          "function errText(" not in html and bool(_fn)
+          and "e.message" not in _fn and "e.code" not in _fn, _fn[:200])
+    check("错误走原样序列化（JSON.stringify(e, null, 2)）",
+          "JSON.stringify(e, null, 2)" in _fn, _fn[:200])
+    check("turn.failed 那条气泡走 note（md 渲染会把 JSON 里的 * _ # 吃掉）",
+          "text: `出错了\\n${errRaw(d.error)}`" in html
+          and "push(pid, { role: 'it', note: true, tools: []," in html, "")
+
+    # 行为门：把 errRaw 抽出来在 node 里真跑。四字段各不相同的错误 —— 四个都得在。
+    _wire = {"code": -32012, "message": "overloaded",
+             "data": {"reason": "MODEL_OVERLOADED", "retryable": True,
+                      "detail": {"upstream": "rate-limited: 60 rpm"}}}
+    _shown = ""
+    import subprocess                      # _run 内别处有局部 import：不自己来一次就是 UnboundLocal
+    try:
+        _cp = subprocess.run(
+            ["node", "-e", _fn + "\nconsole.log(errRaw(" + json.dumps(_wire) + "));"],
+            capture_output=True, text=True, timeout=60)
+        _shown = _cp.stdout if _cp.returncode == 0 else ""
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    if _shown:
+        check("四个字段各不相同的错误，屏幕上四个都在（message / reason / retryable / detail）",
+              all(k in _shown for k in ("overloaded", "MODEL_OVERLOADED", "true",
+                                        "rate-limited: 60 rpm")), _shown[:300])
+        check("不是 [object Object]，也不是只剩一个数字",
+              "[object Object]" not in _shown and _shown.strip() != "-32012", _shown[:300])
+    else:
+        skip("errRaw 的行为（没有 node）", "这台机器没有 node")
+
+    from .llm import _raw_error as _llm_raw
+    from .link import _raw_error as _link_raw
+
+    class _WireErr:
+        def to_wire(self):
+            return _wire
+
+    _reason = _llm_raw(_WireErr())
+    check("ctx.llm 的 reason 是原样 JSON（detail 与 retryable 都在）",
+          isinstance(_reason, str) and all(k in _reason for k in
+                                          ("MODEL_OVERLOADED", "true",
+                                           "rate-limited: 60 rpm")), str(_reason)[:300])
+    check("没有错误对象时原样是 None（不编「没给原因」这种话）", _llm_raw(None) is None, "")
+
+    import aaas as _aaas
+    _w = _link_raw(_aaas.AAASError.of(-32012, reason="MODEL_OVERLOADED",
+                                      detail={"upstream": "rate-limited: 60 rpm"}))
+    check("AAASError 给的是 wire 形状（不是一句话）",
+          isinstance(_w, dict) and _w["data"]["reason"] == "MODEL_OVERLOADED"
+          and _w["data"]["detail"]["upstream"] == "rate-limited: 60 rpm", str(_w)[:300])
+    check("空消息的本地异常给 repr（不显示成一片空白）",
+          _link_raw(ConnectionResetError()) == "ConnectionResetError()", "")
+
     # ---- 第55轮的账：那一排装不下时把最右边那枚**切掉**了
     # 真截图看出来的：默认 380px 恰好装得下，可面板能被拖到 300（clampChatW 下限）、
     # 窗口窄时还会被 max-width 压到 min-width 280 —— 那时这一排内容 312.7px，

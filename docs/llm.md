@@ -95,7 +95,7 @@ ctx.llm.complete(prompt, system=None, tag="", timeout=20)   # ask + wait（只�
 | `invalid` | 模型**没交出**结构化结果（`schema` 给了但没调 `emit_result`，或缺必填） | 换措辞重来／把 `schema` 收窄；`text` 指名缺哪个字段 |
 | `limited` | 真撞到了 `max_steps`（**没设过就永远不会有**），`calls[]` 是完整花销 | 加步数或减少取数 |
 | `rejected` | **改一下就能成功**：没声明 / 额度用尽 / 没连上 / 工具面点名不存在 | 照着 `text` 改，**别重试** |
-| `error` | 要人介入：模型返回失败 | 记下来，别重试 |
+| `error` | 模型返回失败（**原样透传**，见 §6c） | 看 `reason` 里的 `retryable`：`true` 可重试，`false` 别重试 |
 | `timeout` | 这一轮没了（已请求取消） | 别立刻重试 |
 | `cancelled` | 被取消 | — |
 | `running` | **你**没耐心，它还在跑 | 再 `wait` 一次 |
@@ -226,6 +226,28 @@ manifest 级默认值，那是一个独立的小改动，不是这次重构的�
 
 `conv_keep` 三个键都可以单独给、也都可以不给；不给就不裁，代价是请求一轮轮变长 ——
 写它的程序自己负责。
+
+### 6c. 错误原样透传：不挑字段、不拼接、不改写
+
+`status == "error"` 时，`out["reason"]` 是**协议给的错误对象原样序列化**：
+
+```json
+{"code": -32012, "message": "overloaded",
+ "data": {"reason": "MODEL_OVERLOADED", "retryable": true,
+          "detail": {"upstream": "rate-limited: 60 rpm"}}}
+```
+
+0.7.2 及以前这里拼成「模型返回失败：{reason}；{message}」—— `detail` 与
+`retryable` 当场丢掉。而「该不该重试」恰好只写在 `retryable` 里（协议对它的
+定义是「同一请求体原样重发**可能**成功」）：过载与限流在屏幕上长得一模一样，
+处理方式却相反。**少一个字段，读的人就少一条能据以行动的事实。**
+
+界面同理：`errRaw` 只做 `JSON.stringify(e, null, 2)`，不再挑 `message || code`。
+`turn.failed` 那条气泡走 `note`（esc + pre-wrap）—— 走 md 渲染的话，JSON 里的
+`*` `_` `#` 会被吃掉，屏幕上那串就不是协议给的那串了。
+
+本地异常（不是协议对象）给 `repr`：`ConnectionResetError()` 不会显示成一片空白；
+而 `f"{type(exc).__name__}: {exc}"` 是我们拼的一句话，不是它本来的样子。
 
 ---
 
