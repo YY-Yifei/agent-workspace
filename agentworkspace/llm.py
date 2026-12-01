@@ -15,7 +15,7 @@
 取消帧收不到）。插件后端就是执行体，所以同步等一次模型回答与它完全同形。
 
     r = ctx.llm.ask(prompt, system=...)      # 立刻返回 {"status":"queued","job":...}
-    ctx.llm.wait(r["job"], timeout=20)       # 想等的人自己等，且有硬上限
+    ctx.llm.wait(r["job"], timeout=20)       # 想等的人自己等（给多少等多少）
 
 **为什么不蹭程序自己那条 Link**（这是 ``purpose="llm"`` 这套设计的判据，四条）：
 
@@ -41,6 +41,12 @@
 
 **记账口径**（照抄服务端 ``usage.py`` 立下的规矩）：token 以轮终态为准，
 读不到就记 ``null``，**绝不估算、绝不填 0**；任何一轮未知，合计就报 ``null``。
+
+**超时归谁定**（0.7.1 起）：``llm.timeout_s`` 写了就照写的办（``null`` = 不限），
+没写才落到内核兜底 ``DEFAULT_JOB_TIMEOUT``。兜底防的是「服务端永不回话、job 永远
+``running``、而 job 只活 10 分钟 —— 过了连查都查不到」，**不是「我认为你该等多久」**。
+``wait`` 同理：不传有默认，传了就照办，内核不夹。判据一句话 ——
+**每一处 ``if …: 改小这个数`` 都要能指着一行协议说「不改就是错的」，指不出来就别改。**
 """
 
 from __future__ import annotations
@@ -70,9 +76,11 @@ MAX_PROMPT = 12_000
 MAX_INSTRUCTIONS = 4_000
 
 DEFAULT_WAIT = 20.0
-MAX_WAIT = 60.0
+# 一轮的**兜底**超时（秒）：只防一件事 —— 服务端永不回话时 job 永远 ``running``。
+# 它不是上限：``llm.timeout_s`` 写了就照写的办，``null`` = 不限。
+# （0.7.1 之前这里是 ``max(5.0, min(secs, MAX_JOB_TIMEOUT))``：写 300 得 120、
+# 写 1 得 5，回执还只报夹完之后那个数 —— 那不是防护，是替人做决定。）
 DEFAULT_JOB_TIMEOUT = 45.0
-MAX_JOB_TIMEOUT = 120.0
 
 DAILY_ROUNDS = 50
 DAILY_TOKENS = 200_000
@@ -106,6 +114,79 @@ def _make_caller(url: str, token) -> Any:
 
 def _sha(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+
+
+def _fmt_secs(secs: float) -> str:
+    """秒数的人话：``45`` / ``1.5`` / ``0.2`` —— 不把 0.2 说成「0 秒」。"""
+    return f"{float(secs):g}"
+
+
+#: ``resolve_timeout`` 的四种来源，各一句人话（``timeout`` 终态的 reason 用它）。
+#: 报错时**必须说清是哪一种**：极简不等于沉默 —— 一旦内核不替你掐表，那句
+#: reason 就是人定位问题的唯一线索。
+_TIMEOUT_SRC = {
+    "default": "没写 `llm.timeout_s`，用的是内核兜底",
+    "config": "你写的 `llm.timeout_s`",
+    "bad": "`llm.timeout_s` 写的那个值看不懂（要正数秒，或 null = 不限），用了内核兜底",
+    "none": "`llm.timeout_s: null`（你说不限时）",
+}
+
+
+def resolve_timeout(cfg: dict | None) -> tuple[float | None, str]:
+    """一轮的超时秒数与**它从哪来**：``(secs, source)``，``secs=None`` = 不限。
+
+    这是内核在这件事上的**全部**判断 —— 只给兜底，不设上限：
+
+    =========================  ======================  ====================
+    ``llm.timeout_s``          返回                    意思
+    =========================  ======================  ====================
+    没写                        ``(45.0, "default")``   内核兜底（防永不回话）
+    ``null``                    ``(None, "none")``      你说了不限，靠 ``cancel``
+    ``300``                     ``(300.0, "config")``   照写的办（**不被夹到 120**）
+    ``0.5``                     ``(0.5, "config")``     也照办（**不被抬到 5**）
+    ``0`` / ``-3`` / ``"x"``    ``(45.0, "bad")``       看不懂 → 兜底，并在回执里说清
+    =========================  ======================  ====================
+
+    为什么要 ``source``：夹取时代所有的错都长一个样（「45 秒没有结果」），
+    人分不清是「我写的」「兜底」「我写错了」。现在 ``out["timeout_source"]``
+    与那句 reason 一起把这件事说穿。
+
+    Args:
+        cfg: ``plugin.json`` 里 ``llm`` 那一段（传整个 manifest 不算数）。
+
+    Returns:
+        ``(secs | None, source)``；``source`` ∈ ``default`` / ``config`` / ``none`` / ``bad``。
+    """
+    cfg = cfg if isinstance(cfg, dict) else {}
+    if "timeout_s" not in cfg:
+        return DEFAULT_JOB_TIMEOUT, "default"
+    raw = cfg.get("timeout_s")
+    if raw is None:
+        return None, "none"
+    # bool 是 int 的子类：``true`` 在这里不是「1 秒」，是「写错了」。
+    if isinstance(raw, bool) or not isinstance(raw, (int, float, str)):
+        return DEFAULT_JOB_TIMEOUT, "bad"
+    try:
+        secs = float(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_JOB_TIMEOUT, "bad"
+    # NaN / inf / 非正数都不是时长。看不懂就兜底 —— 但**照实说**看不懂。
+    if not (secs > 0) or secs != secs or secs == float("inf"):
+        return DEFAULT_JOB_TIMEOUT, "bad"
+    return secs, "config"
+
+
+def _wait_secs(timeout) -> float | None:
+    """``wait`` 该等多少秒。``None`` = 一直等到终态（你不给上限，内核不加）。"""
+    if timeout is None:
+        return None
+    try:
+        secs = float(timeout)
+    except (TypeError, ValueError):
+        return DEFAULT_WAIT
+    if secs != secs:                      # NaN
+        return DEFAULT_WAIT
+    return max(0.0, secs)                 # 负数 = 0（立刻看一眼），不是「不限」
 
 
 #: pid → 此刻有几层工具在执行。
@@ -365,6 +446,8 @@ class Job:
     steps: int = 0                  # 这一轮走了几步
     depth: int = 0                  # 峰值：执行工具时这个 pid 有几层在跑
     limited: bool = False           # 真撞到了 max_steps（没设过就永远 false）
+    timeout_s: float | None = None  # 这一轮的超时（None = 不限）
+    timeout_source: str = ""        # default | config | none | bad —— 这个数从哪来
     ev: threading.Event = field(default_factory=threading.Event)
 
     def as_dict(self) -> dict:
@@ -385,6 +468,9 @@ class Job:
             "calls": list(self.calls),
             "steps": self.steps,
             "depth": self.depth,
+            # 超时口径：**这个数从哪来**。夹取时代它是查不出来的。
+            "timeout_s": self.timeout_s,
+            "timeout_source": self.timeout_source,
         }
 
 
@@ -612,24 +698,27 @@ class Service:
                 "truncated": truncated,
                 "text": ("问的内容超过 %d 字符，已截断" % MAX_PROMPT) if truncated else ""}
 
-    def wait(self, pid: str, jid, timeout: float = DEFAULT_WAIT) -> dict:
+    def wait(self, pid: str, jid, timeout: float | None = DEFAULT_WAIT) -> dict:
         """等一个 job 的终态。**等不及不算失败**：返回 ``status="running"``。
 
         与 ``status="timeout"`` 分开：那一个是**模型**超时（这一轮已经没了），
         这一个只是**你**没耐心（它还在跑，再 wait 一次就能拿到）。
+
+        ``timeout=None`` = 一直等到终态；给了数就**照办** —— 0.7.1 起不再暗夹到
+        60 秒：你要 90 就等 90。你等的那条线程是你自己的，耐心不该由内核规定。
         """
         job = self._job(pid, jid)
         if job is None:
             return {"status": "rejected", "job": "", "text":
                     "没有这个 job（宿主重启过？job 只在内存里活 10 分钟）"}
-        try:
-            secs = float(timeout)
-        except (TypeError, ValueError):
-            secs = DEFAULT_WAIT
-        secs = max(0.0, min(secs, MAX_WAIT))
+        secs = _wait_secs(timeout)
+        if secs is None:
+            job.ev.wait()
+            return job.as_dict()
         if not job.ev.wait(secs):
             return {"status": "running", "job": job.id, "tag": job.tag,
-                    "text": f"{secs:.0f} 秒还没出结果 —— 还在跑，稍后再 wait 一次"}
+                    "text": f"{_fmt_secs(secs)} 秒还没出结果 —— 还在跑，"
+                            f"稍后再 wait 一次"}
         return job.as_dict()
 
     def cancel(self, pid: str, jid) -> dict:
@@ -822,15 +911,10 @@ class Service:
     def _submit(self, coro) -> None:
         asyncio.run_coroutine_threadsafe(coro, self._ensure_loop())
 
-    def _timeout(self, pid: str) -> float:
+    def _timeout(self, pid: str) -> tuple[float | None, str]:
+        """这一轮等多久（``None`` = 不限）与那个数从哪来。见 ``resolve_timeout``。"""
         prog = self.rt.program(pid)
-        cfg = (getattr(prog, "manifest", None) or {}).get("llm")
-        cfg = cfg if isinstance(cfg, dict) else {}
-        try:
-            secs = float(cfg.get("timeout_s", DEFAULT_JOB_TIMEOUT))
-        except (TypeError, ValueError):
-            secs = DEFAULT_JOB_TIMEOUT
-        return max(5.0, min(secs, MAX_JOB_TIMEOUT))
+        return resolve_timeout((getattr(prog, "manifest", None) or {}).get("llm"))
 
     def _int_cfg(self, pid: str, key: str) -> int | None:
         """读一个整数型配置。**没写 = None = 不设限**（不是「用默认值」）。"""
@@ -1082,17 +1166,31 @@ class Service:
             except Exception:
                 pass
 
-        timeout = self._timeout(job.pid)
+        timeout, tsrc = self._timeout(job.pid)
+        job.timeout_s, job.timeout_source = timeout, tsrc
+        if timeout is None:
+            # 你说不限 —— 内核就不再替你掐表。代价也如实说：这一格会被一直占着。
+            # 「不设限」是权利，「占着格」是它的价格，两件事都要摆在同一句话里。
+            note = ((note + " ") if note else "") + (
+                "这一轮不限时（`llm.timeout_s: null`）：服务端若永不回话，它会一直"
+                "占着这个程序的那一格，直到 `cancel`（或宿主退出）。")
         try:
-            final = await asyncio.wait_for(turn.end(), timeout)
+            if timeout is None:
+                final = await turn.end()
+            else:
+                final = await asyncio.wait_for(turn.end(), timeout)
         except asyncio.TimeoutError:
             try:
                 await caller.cancel(turn.turn_id)
             except Exception:
                 pass
+            # 说清**这个数是谁定的**：夹取时代所有超时都长成「45 秒没有结果」，
+            # 分不出是兜底还是自己写的 —— 于是人只会去猜。
             self._finish(job, "timeout",
-                         reason=f"{timeout:.0f} 秒没有结果，已请求取消"
-                                f"（模型或服务端卡住了 —— 别立刻重试）")
+                         reason=(f"{_fmt_secs(timeout)} 秒没有结果"
+                                 f"（{_TIMEOUT_SRC.get(tsrc, '超时来源不明')}），"
+                                 f"已请求取消（模型或服务端卡住了 —— 别立刻重试）"),
+                         note=note)
             return
 
         usage = getattr(final, "usage", None)
@@ -1205,9 +1303,12 @@ class Face:
         return self._svc().turn(self._pid, prompt, tools=tools, schema=schema,
                                 system=system, tag=tag, conv=conv)
 
-    def wait(self, job, timeout: float = DEFAULT_WAIT) -> dict:
+    def wait(self, job, timeout: float | None = DEFAULT_WAIT) -> dict:
         """等结果。终态：``ok`` / ``error`` / ``cancelled`` / ``timeout`` /
         ``rejected``；**等不及**返回 ``running``（它还在跑，再等一次就行）。
+
+        不传 = 等 ``DEFAULT_WAIT``（20 秒）；给了数照办（**不再暗夹到 60 秒**）；
+        ``None`` = 一直等到终态。
         """
         return self._svc().wait(self._pid, job, timeout)
 
@@ -1216,8 +1317,8 @@ class Face:
         return self._svc().cancel(self._pid, job)
 
     def complete(self, prompt: str, system: str | None = None,
-                 tag: str = "", timeout: float = DEFAULT_WAIT) -> dict:
-        """``ask`` + ``wait`` 的便利壳，直接给终态。
+                 tag: str = "", timeout: float | None = DEFAULT_WAIT) -> dict:
+        """``ask`` + ``wait`` 的便利壳，直接给终态（``timeout=None`` = 等到终态）。
 
         **只适合人点按钮触发的那条路**（一个 HTTP 线程等一会儿没关系）。
         在 agent 的工具调用或事件回调里请用 ``ask`` —— 那里等一秒都会堵住别人。

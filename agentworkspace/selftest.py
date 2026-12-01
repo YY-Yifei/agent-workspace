@@ -4928,6 +4928,81 @@ def _run() -> int:
         _cf.unlink(missing_ok=True)
         (WS / "llm-conv" / "llmtest" / "busy.json").unlink(missing_ok=True)
         time.sleep(0.3)
+
+        # 门8（第64轮）：超时 —— 内核只给兜底，数字归写 plugin.json 的人。
+        #
+        # 改之前：``max(5.0, min(secs, 120.0))``。写 300 得 120、写 1 得 5，
+        # 而回执只报夹完之后那个数 —— 那不是防护，是替人做决定，而且**不打招呼**。
+        # 现在只有「没写」和「看不懂」才落到兜底，两种在 ``timeout_source`` 里分得开。
+        # 先钉纯函数：表驱动，红的时候一眼看出是哪一格错。
+        _cases = [
+            ({}, 45.0, "default"),
+            ({"timeout_s": 300}, 300.0, "config"),      # 不被夹到 120
+            ({"timeout_s": 0.5}, 0.5, "config"),        # 不被抬到 5
+            ({"timeout_s": "90"}, 90.0, "config"),      # 字符串数字照收
+            ({"timeout_s": None}, None, "none"),        # 明说「不限」
+            ({"timeout_s": 0}, 45.0, "bad"),            # 0 不是时长
+            ({"timeout_s": -3}, 45.0, "bad"),
+            ({"timeout_s": "abc"}, 45.0, "bad"),
+            ({"timeout_s": True}, 45.0, "bad"),         # bool 不是 1 秒
+            ({"timeout_s": float("inf")}, 45.0, "bad"),
+        ]
+        _wrong = [(c, _Llm.resolve_timeout(c), (s, src_))
+                  for c, s, src_ in _cases
+                  if _Llm.resolve_timeout(c) != (s, src_)]
+        check("超时口径：没写用兜底 / 写了照办（300 不夹 120、0.5 不抬 5）/ "
+              "null 不限 / 胡写的兜底且标 bad",
+              not _wrong, str(_wrong)[:260])
+        check("wait 的耐心也不被暗夹：要 90 就 90、None 等到终态、负数=立刻看一眼",
+              (_Llm._wait_secs(90), _Llm._wait_secs(None), _Llm._wait_secs(-5),
+               _Llm._wait_secs("x"))
+              == (90.0, None, 0.0, _Llm.DEFAULT_WAIT),
+              str((_Llm._wait_secs(90), _Llm._wait_secs(None),
+                   _Llm._wait_secs(-5), _Llm._wait_secs("x"))))
+
+        # 真链路①：写了 1.5 秒，就真的 1.5 秒（以前会被抬到 5 —— 门用**耗时**认）
+        _mkplug("llmfast", {"daily_rounds": 20, "timeout_s": 1.5})
+        # 真链路②：null = 不限（1 秒之后它必须**还在跑**）
+        _mkplug("llmnone", {"daily_rounds": 20, "timeout_s": None})
+        # 真链路③：胡写的值 → 兜底，且回执说「看不懂」
+        _mkplug("llmbad", {"daily_rounds": 20, "timeout_s": "很久"})
+        rt.scan()
+        _Llm.CALLER_CLASS = _FakeCaller
+        check("胡写的 timeout_s → 落到兜底，来源标 bad（不冒充、不静默夹）",
+              rt.llm._timeout("llmbad") == (_Llm.DEFAULT_JOB_TIMEOUT, "bad"),
+              str(rt.llm._timeout("llmbad")))
+        check("没写 timeout_s 的程序 → 兜底 45 秒（躲开就会永挂）",
+              rt.llm._timeout("pomodoro") == (_Llm.DEFAULT_JOB_TIMEOUT, "default"),
+              str(rt.llm._timeout("pomodoro")))
+
+        rt.llm._chans.pop("llmfast", None)
+        _FakeCaller.script[:] = [("hang",)]
+        _t0 = time.time()
+        _h1 = rt.llm.ask("llmfast", "卡住的这一条")
+        _h1o = rt.llm.wait("llmfast", _h1.get("job"), 15)
+        _dt1 = time.time() - _t0
+        _h1r = str(_h1o.get("reason") or "")
+        check("写了 1.5 秒就 1.5 秒收工（没被抬到 5）",
+              _h1o.get("status") == "timeout" and _dt1 < 4.0,
+              f'{_h1o.get("status")} {_dt1:.2f}s {_h1r[:80]}')
+        check("超时回执说清「这个数是你写的」（不再是所有超时都长一个样）",
+              "1.5" in _h1r and "timeout_s" in _h1r, _h1r[:160])
+        check("回执带读数：timeout_s / timeout_source（夹取时代查不出来）",
+              (_h1o.get("timeout_s"), _h1o.get("timeout_source")) == (1.5, "config"),
+              f'{_h1o.get("timeout_s")} / {_h1o.get("timeout_source")}')
+
+        rt.llm._chans.pop("llmnone", None)
+        _FakeCaller.script[:] = [("hang",)]
+        _h2 = rt.llm.ask("llmnone", "不限时的这一条")
+        _h2o = rt.llm.wait("llmnone", _h2.get("job"), 1.0)
+        check("timeout_s: null → 一秒之后它**还在跑**（内核不再替你掐表）",
+              _h2o.get("status") == "running", str(_h2o)[:120])
+        rt.llm.cancel("llmnone", _h2.get("job"))
+        _h2c = rt.llm.wait("llmnone", _h2.get("job"), 10)
+        check("不限时也要能把价格说出口（占着那一格，直到 cancel）",
+              "不限时" in str(_h2c.get("note") or ""), str(_h2c.get("note"))[:160])
+        for _p in ("llmfast", "llmnone"):
+            rt.llm._chans.pop(_p, None)
     finally:
         _Llm.CALLER_CLASS = _old_cls
         rt.llm.stop()

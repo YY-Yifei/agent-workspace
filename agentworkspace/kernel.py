@@ -374,7 +374,8 @@ SERVICE_DOC: dict[str, str] = {
            "`r = ctx.llm.ask(\"……\", system=\"你是摘要器\")` 立刻拿到 job，"
            "再 `ctx.llm.wait(r[\"job\"], timeout=20)` 取结果。"
            "**别同步等**（会堵住整个程序）；**别在页面里打模型**（页面不花钱）。"
-           "要先在 plugin.json 声明 `\"llm\": {\"daily_rounds\": 50}`。",
+           "要先在 plugin.json 声明 `\"llm\": {\"daily_rounds\": 50}`；"
+           "一轮等多久由 `llm.timeout_s` 定（不写 = 45 秒兜底，`null` = 不限）。",
 }
 
 

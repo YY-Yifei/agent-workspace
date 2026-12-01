@@ -110,6 +110,8 @@ out["data"]    # {"summary": ..., "topics": [...]}  ← 程序用这个
 out["calls"]   # [{"name":"errors","status":"ok","ms":12}, {"name":"emit_result",...}]
 out["steps"]   # 3
 out["depth"]   # 1 —— 执行工具时这个 pid 有几层在跑（§8）
+out["timeout_s"]       # 90.0 —— 这一轮等多久（null = 不限）
+out["timeout_source"]  # "config" —— 这个数是谁定的（见 §6b）
 ```
 
 `text` 给人看，`data` 给程序用，`calls` 说明钱花在哪几次调用上。
@@ -181,13 +183,42 @@ for _ in range(max_steps):
 | 键 | 缺省 | 谁在读 |
 |---|---|---|
 | `daily_rounds` | 50（出厂兜底） | `Service._quota` |
-| `timeout_s` | 45（5–120，出厂兜底） | `Service` |
+| `timeout_s` | 45（**只在没写时兜底**；`null` = 不限） | `Service._timeout` |
 | `max_steps` | `null` = 不限 | `Service._max_steps` |
 | `conv_keep` | `null` = 不裁 | `Service._conv_keep` |
 
 `max_steps` 与 `conv_keep` 与 `daily_rounds` 的性质不同：前者**没有出厂默认**。
 「该不该限、限多少」是写 manifest 的那个人的判断，不是内核的；内核只在真撞到时
 如实报 `limited`。
+
+### 6b. 超时：内核只给兜底，数字归你
+
+| 你写什么 | 这一轮等多久 | `timeout_source` |
+|---|---|---|
+| 不写 | 45 秒（内核兜底） | `default` |
+| `"timeout_s": 90` | 90 秒 | `config` |
+| `"timeout_s": 300` | 300 秒（**不夹到 120**） | `config` |
+| `"timeout_s": 0.5` | 0.5 秒（**不抬到 5**） | `config` |
+| `"timeout_s": null` | 不限（靠 `cancel`） | `none` |
+| `"timeout_s": 0` / `"x"` / `true` | 45 秒，且 `reason` 里说「看不懂，用了兜底」 | `bad` |
+
+0.7.0 及以前是 `max(5.0, min(secs, 120.0))`：写 300 得 120、写 1 得 5，而回执
+只报**夹完之后**那个数 —— 那不是防护，是替人做决定。现在只有「没写」和
+「看不懂」才落到兜底，而且两种在 `timeout_source` 与 `reason` 里分得开。
+
+`wait` 那一侧同理：`wait(job, timeout=90)` 就是等 90（0.7.0 及以前被暗夹到
+60 —— 一样是没打招呼就改了你的数）；`wait(job, timeout=None)` 一直等到终态；
+不传才用 `DEFAULT_WAIT`（20 秒）。**你等的那条线程是你自己的，耐心不该由内核规定。**
+
+**兜底防的是什么**（唯一一条要留在内核里的理由）：`Turn.end()` 是
+`await self._done.wait()`（`aaas/caller.py:205-216`），**服务端对一轮没有
+deadline**。服务端不回话，这一轮就永不返回 —— 而 job 只在内存里活 10 分钟
+（`JOB_KEEP`），过了连查都查不到，人只看到「一直在 running」。
+**「有一道上界」是骨架，「上界是多少」是政策。**
+
+**不限时的价格**（`null` 时 `out["note"]` 会明说）：那一轮会一直占着这个程序的
+「1 跑 + 3 等」那一格，直到 `cancel` 或宿主退出。想不设限是你的权利，占着格是
+它的价格，两件事写在同一句话里。
 
 **`tools` 与 `schema` 目前由调用点给，不从 manifest 读。** 理由：「这一轮要什么」
 本来就随调用点变（同一个程序，摘要那一轮不要工具，诊断那一轮要）。如果确实需要
