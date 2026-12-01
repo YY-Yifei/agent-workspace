@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
 import threading
 import time
@@ -118,6 +119,34 @@ JS_MAIN = r"""
   out.prefill = document.querySelector('#aaasurl').value;
   out.stateUrl = S.settings.url;
   out.focusOk = (document.activeElement || {}).id === 'aaasurl';
+
+  // 6) 版本那一行：打开面板就该看见，而且是**标题行右端**（不是新的一格设置项）
+  const ve = document.querySelector('#setver');
+  const form = document.querySelector('#setform');
+  out.ver = (() => {
+    if (!ve || !form) return null;
+    const r = ve.getBoundingClientRect(), d = form.getBoundingClientRect();
+    return {text: ve.textContent, title: ve.title, inDialog: form.contains(ve),
+            left: Math.round(r.left), right: Math.round(r.right),
+            dlgLeft: Math.round(d.left), dlgRight: Math.round(d.right),
+            visible: r.width > 0 && r.height > 0
+                     && getComputedStyle(ve).display !== 'none'
+                     && getComputedStyle(ve).visibility !== 'hidden',
+            stateVer: (S.version && S.version.version) || '',
+            stateSrc: (S.version && S.version.source) || ''};
+  })();
+
+  /* 6b) 读不到版本时**不许编**：把它按「unknown」画一次，看它说的是不是「未知」。
+     这一条测的是兜底，不是主路径 —— 主路径错了上面那几条会红。 */
+  if (ve) {
+    const keep = S.version;
+    S.version = {version: '', source: 'unknown'};
+    paintVersion();
+    out.verUnknown = ve.textContent;
+    S.version = keep;
+    paintVersion();
+    out.verRestored = ve.textContent;
+  }
   return out;
 })()
 """
@@ -139,6 +168,9 @@ JS_GATE = r"""
   S.phase[pid] = 'idle'; paintComposer(pid); paintThread();
   out.idle = snap();
   out.taDisabled = !!ta.disabled;
+  /* 起点有几枚按钮，就先记下来 —— 「原地变停止」的判据是**没多出来**，
+     不是「只有一枚」：第62轮加了一枚「图」，写死 1 的门当场就红了。 */
+  out.btnCountIdle = document.querySelectorAll('#composer button').length;
 
   // 1) 按下发送（直接把相位推过去，不真发请求）
   setPhase(pid, 'submit');
@@ -157,7 +189,8 @@ JS_GATE = r"""
   // 3) 受理：按钮原地变「停止」（同一个位置，不是多出一个按钮）
   setPhase(pid, 'started');
   out.running = snap();
-  out.btnIsSame = document.querySelectorAll('#composer button').length;
+  out.btnCountRunning = document.querySelectorAll('#composer button').length;
+  out.btnIsSameNode = document.querySelector('#sendb') === btn;   // 同一枚，不是换了一枚
 
   // 4) 点停止 → 前端**真的**打了 /cancel（拦下 fetch 看地址）
   const real = window.fetch;
@@ -179,8 +212,29 @@ JS_GATE = r"""
   paintThread();
   out.afterCancel = snap();
   out.keptText = document.querySelector('#thread').textContent.indexOf('已经跑了一半的回答') >= 0;
-  const note = document.querySelector('.stopnote');
-  out.stopNote = note ? note.textContent : null;
+  /* 停止小字从「一个 .stopnote 元素」变成「一条消息」（role:'it', note:true）：
+     它现在占的是这一轮后面的位置，和别的提示一样能被撤回、能留历史。 */
+  const lastOf = () => msgs(pid)[msgs(pid).length - 1] || {};
+  out.stopNote = lastOf().text || null;
+  out.stopNoteIsNote = !!lastOf().note;
+  const retractBefore = document.querySelectorAll('.retract').length;
+
+  /* 5b) 服务端说「这一轮不计入上下文」（`turn.completed.retracted`）→ 塌成记号。
+     判据**只认服务端**：界面没有「我请求过停止的那几轮」，自己判错的方向恰好是
+     把真答案撤掉（第62轮的账）。所以这一条必须由服务端那一格驱动。 */
+  S.cur[pid] = null;
+  const mMeR = push(pid, {role: 'me', text: '这句被撤回了'});
+  const mItR = push(pid, {role: 'it', text: '半句回答',
+                          tools: [{label: '🛠 工具 · z', status: '运行中', text: ''}]});
+  mMeR.turn = 'tX'; mItR.turn = 'tX';
+  S.cur[pid] = msgs(pid).indexOf(mItR);
+  on({type: 'turn.completed', pid,
+      data: {status: 'cancelled', retracted: true, turnId: 'tX'}});
+  paintThread();
+  const mark = document.querySelector('.retract');
+  out.retractText = mark ? mark.textContent.replace(/\s+/g, ' ').trim() : null;
+  out.retractTool = ((msgs(pid).find((x) => x.retract) || {}).tools || [{}])[0].status || null;
+  out.retractNew = document.querySelectorAll('.retract').length - retractBefore;
 
   // 6) 一字未产出的那一轮：不留空气泡，换成一行「已停止」小字
   S.cur[pid] = null;
@@ -218,10 +272,17 @@ JS_GATE = r"""
   push(pid, {role: 'it', text: '半句',
              tools: [{label: '🛠 工具 · y', status: '运行中', text: ''}]});
   S.cur[pid] = msgs(pid).length - 1;
+  /* 基线在这里取：上面 5b 自己就要造一枚记号，用它的那个基线量出来恒为 1
+     —— 门会「红得好像页面错了」，其实量的是上一段。 */
+  const retractAt6d = document.querySelectorAll('.retract').length;
   on({type: 'turn.completed', pid, data: {status: 'cancelled'}});
   paintThread();
-  const notes = document.querySelectorAll('.stopnote');
-  out.stopNoteNoTool = notes.length ? notes[notes.length - 1].textContent : null;
+  const afterStop = msgs(pid)[msgs(pid).length - 1] || {};
+  out.stopNoteNoTool = afterStop.text || null;
+  out.toolInterrupted = msgs(pid).some(
+    (x) => (x.tools || []).some((t) => t.status === '已中断'));
+  /* 没说撤回就**不许**出现撤回记号：判据是「记号数量没变」。 */
+  out.retractDelta = document.querySelectorAll('.retract').length - retractAt6d;
 
   // 7) 连接断了：闸门必须开回去（否则界面永久「运行中」，只能重启）
   setPhase(pid, 'started');
@@ -364,6 +425,7 @@ def _probe(port: int) -> dict:
 def _judge(r: dict, box: dict, disk: dict, api: dict) -> list[dict]:
     drag = r.get("drag") or {}
     gear = r.get("gear") or {}
+    ver = r.get("ver") or {}
     return [
         {"name": "有页面的程序是两栏，中缝有抓手",
          "ok": bool(r.get("hasPane") and r.get("hasGutter"))},
@@ -437,6 +499,27 @@ def _judge(r: dict, box: dict, disk: dict, api: dict) -> list[dict]:
         {"name": "Escape 能关掉面板",
          "ok": box.get("closedByEsc") is True},
 
+        # -- 标题行上那一行版本号（第63轮）----------------------------------
+        {"name": "设置面板里画出了版本号，而且真的看得见（不是 display:none）",
+         "ok": bool(ver.get("visible")) and ver.get("inDialog") is True,
+         "detail": str(ver)},
+        {"name": "它在标题行的右半边（一行小字，不是新的一格设置项）",
+         "ok": (ver.get("left") or 0) > (ver.get("dlgLeft", 0) + ver.get("dlgRight", 0)) / 2
+               and (ver.get("right") or 1e9) <= (ver.get("dlgRight", 0) or -1),
+         "detail": f"ver {ver.get('left')}..{ver.get('right')} / "
+                   f"dlg {ver.get('dlgLeft')}..{ver.get('dlgRight')}"},
+        {"name": "写的号就是服务端说的那个（界面不自己知道版本）",
+         "ok": bool(ver.get("stateVer"))
+               and str(ver.get("text") or "").find(str(ver.get("stateVer"))) >= 0,
+         "detail": f"text={ver.get('text')!r} state={ver.get('stateVer')!r}"},
+        {"name": "形状是 vX.Y.Z（人能一眼认出「这是版本」）",
+         "ok": re.match(r"^v\d+\.\d+\.\d+", str(ver.get("text") or "")) is not None,
+         "detail": str(ver.get("text"))},
+        {"name": "读不到版本时如实说「版本未知」（不拿一个常量顶上）",
+         "ok": r.get("verUnknown") == "版本未知"
+               and str(r.get("verRestored") or "").startswith("v"),
+         "detail": f"unknown={r.get('verUnknown')!r} restored={r.get('verRestored')!r}"},
+
         # -- 对话闸门（忙时禁发 / 按得动停止）------------------------------
         *[{"name": n, "ok": ok, "detail": d} for n, ok, d in _judge_gate(box.get("gate") or {})],
     ]
@@ -468,9 +551,12 @@ def _judge_gate(g: dict) -> list[tuple[str, bool, str]]:
         # dispatchEvent 造出来的 KeyboardEvent 是 untrusted 的，Chromium 不会为它
         # 执行默认的文本插入，`ta.value` 根本不可能多出一个换行，所以这条断言
         # 无论代码怎么写都绿。真正能证伪的是上一条「一个字都不提交」，那条在。
-        ("服务端受理后按钮**原地**变「停止」（没多出按钮）",
+        ("服务端受理后按钮**原地**变「停止」（还是那一枚，也没多出一枚）",
          running.get("label") == "停止" and running.get("disabled") is False
-         and g.get("btnIsSame") == 1, f"{running} / 按钮数={g.get('btnIsSame')}"),
+         and g.get("btnIsSameNode") is True
+         and g.get("btnCountRunning") == g.get("btnCountIdle"),
+         f"{running} / 同一枚={g.get('btnIsSameNode')} "
+         f"按钮数 {g.get('btnCountIdle')}→{g.get('btnCountRunning')}"),
         ("停止键是红的（.stop）", "stop" in str(running.get("cls")), str(running.get("cls"))),
         ("点停止 → 前端真的打了 /cancel（原来全文件调用过 0 次）",
          any("/cancel" in u for u in (g.get("cancelUrls") or [])), str(g.get("cancelUrls"))),
@@ -478,12 +564,19 @@ def _judge_gate(g: dict) -> list[tuple[str, bool, str]]:
          stopping.get("label") == "正在停止…" and stopping.get("disabled") is True, str(stopping)),
         ("被停止的那一轮：已产出的内容**保留**（删掉等于撒谎）",
          g.get("keptText") is True and cancel.get("label") == "发送", str(cancel)),
-        ("尾巴上注明「已停止」，并说清操作不会撤回",
-         "已停止" in str(g.get("stopNote")) and "不会撤回" in str(g.get("stopNote")),
+        ("停下来之后：答案留着，并记一行说清「这不是你请求的停止」",
+         "不是你请求的停止" in str(g.get("stopNote"))
+         and "答案留在上下文里" in str(g.get("stopNote"))
+         and g.get("stopNoteIsNote") is True,
          str(g.get("stopNote"))),
+        ("服务端说「这一轮不算数」（retracted）→ 塌成一枚记号，写「不计入上下文」",
+         "不计入上下文" in str(g.get("retractText")) and g.get("retractNew") == 1,
+         f"{g.get('retractText')!r} 新增={g.get('retractNew')}"),
+        ("被撤的那一轮里在飞的卡标「已中断」（不会再有 call.result）",
+         g.get("retractTool") == "已中断", str(g.get("retractTool"))),
         ("一字未产出的那一轮不留空气泡（否则像「答了但内容丢了」）",
          g.get("emptyBubbles") == 0, f"空气泡 {g.get('emptyBubbles')} 个"),
-        ("一字未产出时换成一行「已停止」小字", g.get("lastText") == "已停止",
+        ("一字未产出时换成一行「已停止…」小字", str(g.get("lastText") or "").startswith("已停止"),
          str(g.get("lastText"))),
         ("连接断了自动解锁（否则界面永久「运行中」，只能重启）",
          down.get("label") == "发送" and down.get("disabled") is False, str(down)),
@@ -493,8 +586,11 @@ def _judge_gate(g: dict) -> list[tuple[str, bool, str]]:
          f"接住={g.get('midJoinText')} 新增={g.get('midJoinAdded')} 条"),
         ("删掉一条消息后，流式写入仍指向原来那一条（索引要跟着挪）",
          g.get("curAfterDrop") == "正在写的回答", str(g.get("curAfterDrop"))),
-        ("一张卡都没跑完就被停：不写「已经跑完的操作不会撤回」",
-         str(g.get("stopNoteNoTool") or "").strip() == "已停止", str(g.get("stopNoteNoTool"))),
+        ("没跑完的卡被停：标「已中断」，且**不说**撤回（那时它是假话）",
+         g.get("toolInterrupted") is True and g.get("retractDelta") == 0
+         and "撤回" not in str(g.get("stopNoteNoTool") or ""),
+         f"已中断={g.get('toolInterrupted')} 新记号={g.get('retractDelta')} "
+         f"note={g.get('stopNoteNoTool')!r}"),
     ]
 
 

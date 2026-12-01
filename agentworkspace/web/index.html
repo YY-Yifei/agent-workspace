@@ -352,6 +352,13 @@
     border-radius:14px;padding:18px 20px 16px;display:flex;flex-direction:column;gap:12px;
     box-shadow:0 24px 60px rgba(0,0,0,.35)}
   .dlg h3{margin:0;font-size:15px;font-weight:600}
+  /* 标题行：左边「设置」，右边这一行小字（工作台自己的版本号）。
+     版本**不是设置项** —— 它改不动，只是「我在跑的是什么」，所以不给它控件、
+     不为它单开一页「关于」。一行字放在标题行右端，顺手就能读。
+     （.dlg 已经是 user-select:text，所以这串号能选中复制 —— 填 issue 要用它。） */
+  .dlg .dhd{display:flex;align-items:baseline;justify-content:space-between;gap:10px}
+  .dlg .ver{font-size:11px;color:var(--dim);white-space:nowrap;
+    font-variant-numeric:tabular-nums}
   .dlg label{font-size:12px;color:var(--dim);display:flex;flex-direction:column;gap:6px}
   .dlg input{padding:9px 12px;border:1px solid var(--line);border-radius:10px;background:var(--bg);
     color:var(--ink);font:inherit;font-size:13px;outline:none}
@@ -457,7 +464,7 @@
 </div>
 <div id="mask" aria-hidden="true">
   <form class="dlg" id="setform">
-    <h3>设置</h3>
+    <div class="dhd"><h3>设置</h3><span class="ver" id="setver"></span></div>
     <div class="field">
       <span>外观</span>
       <div class="seg" id="themeseg" role="radiogroup" aria-label="外观">
@@ -541,6 +548,7 @@ const S = {
   stitle: {},        // 每个程序当前会话的标题（悬停里那句「当前会话：…」）
   settings: { url: '', theme: 'auto' },   // theme: auto | dark | light
   vcs: { enabled: false, reason: '' },   // 版本化开关（内核没装 pure-python-git 时为 false）
+  version: { version: '', source: 'unknown' },   // 工作台自己的号（/api/state 给，界面不猜）
   msgs: {},       // pid → [{role:'me'|'it', text, tools:[{label,status,text}]}]
   cur: {},        // pid → 当前这一轮那条消息的下标
   tick: {},       // pid → 被事件碰过几次（用来判断 /api/state 的快照是否已过期）
@@ -578,6 +586,8 @@ async function loadState() {
   S.settings = st.settings || S.settings;   // 两项：连哪个道（url）+ 什么外观（theme）
   applyTheme(S.settings.theme);             // 真源到了就重贴：缓存只管第一帧
   S.vcs = st.vcs || S.vcs;                  // 版本化是否可用：门只搬运，不重新发明
+  S.version = st.version || S.version;      // 同上：版本号也只从这一格来
+  paintVersion();
   for (const [pid, a] of Object.entries(st.agents || {})) {
     if ((S.tick[pid] || 0) !== (tick0[pid] || 0)) continue;   // 这份快照已经过期
     S.agents[pid] = { status: a.status, error: a.error, busy: a.busy };
@@ -661,6 +671,28 @@ function paintConn() {
     : err ? `当前：连不上 —— ${err}`
     : '当前：还没有程序连过（说一句话就会连）';
   el.className = 'hint' + (ready ? ' ok' : (err ? ' bad' : ''));
+}
+
+/* 版本号：**界面不自己知道版本**。写一个常量在页面里就是第二份真源 ——
+   发版那天改了 pyproject、忘了改它，界面就一直诚实地报一个假号，而假号比报错
+   更可信（人会拿它去填 issue）。所以只认 /api/state 的 `version` 那一格，
+   这里只负责把「号 + 来源」画成一句人话。 */
+function paintVersion() {
+  const el = $('#setver');
+  if (!el) return;
+  const v = (S.version && S.version.version) || '';
+  const src = (S.version && S.version.source) || 'unknown';
+  if (!v) {              // 读不到就说读不到：不拿任何一个常量顶上
+    el.textContent = '版本未知';
+    el.title = '读不到版本号：既没有 pyproject.toml，也没有安装元数据';
+    return;
+  }
+  /* 「源码」两个字是**信息**，不是修饰：手边这份可能带着还没提交的改动 ——
+     号和发出去的那个一样，行为可能不一样。别人按这个号去复现时会踩空。 */
+  el.textContent = src === 'checkout' ? `v${v}（源码）` : `v${v}`;
+  el.title = src === 'checkout'
+    ? `工作台 ${v} —— 跑的是源码检出（不是装好的那一份）`
+    : `工作台 ${v} —— 已安装的包`;
 }
 
 /* ------------------------------------------------------------------ 舞台 */
@@ -2311,6 +2343,7 @@ function openSettings() {
   paintThemeSeg();
   setHint('');
   paintConn();
+  paintVersion();          // 版本是「打开就能看见」的东西，不等下一次 state
   $('#aaasurl').focus();
   $('#aaasurl').select();
 }

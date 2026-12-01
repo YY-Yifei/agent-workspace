@@ -287,6 +287,48 @@ def _run() -> int:
     check("程序页面 200 且是 html",
           code == 200 and b"<html" in body.lower(), f"{code} {hdrs.get('content-type')}")
 
+    print("[4c] 版本号：真源只有一份（pyproject.toml），界面不自己知道")
+    from . import version as _ver
+
+    _root = Path(__file__).resolve().parent.parent
+    _toml = (_root / "pyproject.toml").read_text(encoding="utf-8")
+    _tv = _ver._from_toml(_toml)
+    check("pyproject 里有版本号，手写扫描器读得到", bool(_tv), repr(_tv))
+    try:
+        import tomllib as _tl
+    except ImportError:            # 3.10：只有手写那条路，它就更得准
+        _tl = None
+    if _tl is None:
+        skip("手写扫描器对账", "3.10 上没有 tomllib，没有可对账的第二个读数")
+    else:
+        _real = _tl.loads(_toml).get("project", {}).get("version", "")
+        check("手写扫描器与真解析器（tomllib）读数一致", _tv == _real, f"{_tv!r} vs {_real!r}")
+    # 扫描器唯一的那点技巧：只认 [project] 段。喂一个反例，而不是相信注释
+    check("只认 [project] 段：tool.* 里的同名键不算（那是别的工具的版本）",
+          _ver._from_toml('[project]\nversion = "1.2.3"\n[tool.x]\nversion = "9.9.9"\n')
+          == "1.2.3")
+    check("没有 version 就给空串（不猜一个数出来）",
+          _ver._from_toml('[project]\nname = "x"\n') == "")
+
+    _vinfo = state.get("version") or {}
+    check("/api/state 带着版本号，且与 pyproject 一致",
+          _vinfo.get("version") == _tv, f"{_vinfo} vs {_tv!r}")
+    check("来源是三档之一（checkout / installed / unknown）",
+          _vinfo.get("source") in ("checkout", "installed", "unknown"), str(_vinfo))
+    check("本节是在源码检出里跑的 → 必须如实说 checkout（号一样、行为可能不一样）",
+          _vinfo.get("source") == "checkout", str(_vinfo))
+
+    # 单真源门：代码/页面里出现「当前这个号」= 多了一份会漂的真源
+    _srcs = [q for q in sorted(Path(__file__).parent.rglob("*"))
+             if q.is_file() and q.suffix in (".py", ".html", ".js", ".css")]
+    _hits = [f"{q.relative_to(Path(__file__).parent)}:{i}"
+             for q in _srcs
+             for i, line in enumerate(
+                 q.read_text(encoding="utf-8", errors="replace").splitlines(), 1)
+             if _tv and _tv in line]
+    check("代码/页面里没有版本号字面量（有就是第二份真源，发版那天必漂）",
+          not _hits, ", ".join(_hits[:6]))
+
     print("[4b] 设置：全系统只有一个设置项 —— aaas-service 地址")
     import tempfile
     from . import settings as st

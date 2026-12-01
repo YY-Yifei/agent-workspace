@@ -25,7 +25,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from . import sessions, settings
+from . import sessions, settings, version
 
 mimetypes.add_type("text/javascript", ".js")
 mimetypes.add_type("text/css", ".css")
@@ -189,6 +189,11 @@ class Handler(BaseHTTPRequestHandler):
             vcs_ok, vcs_why = pluginvcs.available()
             st = rt.state()
             return self._json({**st,
+                               # 这个工作台**自己**的版本号：真源是 pyproject.toml，
+                               # 由 version.py 读出来（装好的包读 dist 元数据、源码
+                               # 检出读手边那份）。界面那行小字只认这一格 ——
+                               # **界面不该自己知道版本**，知道就多了一处会漂的真源。
+                               "version": version.info(),
                                "native": App.native.info() if App.native else {},
                                # 设置面板要的那两项：连哪个道 + 什么外观。
                                # 主题是「这台机器上这个工作台长什么样」，
