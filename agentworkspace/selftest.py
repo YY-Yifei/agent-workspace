@@ -290,10 +290,35 @@ def _run() -> int:
     print("[4c] 版本号：真源只有一份（pyproject.toml），界面不自己知道")
     from . import version as _ver
 
-    _root = Path(__file__).resolve().parent.parent
-    _toml = (_root / "pyproject.toml").read_text(encoding="utf-8")
-    _tv = _ver._from_toml(_toml)
-    check("pyproject 里有版本号，手写扫描器读得到", bool(_tv), repr(_tv))
+    # 门的自足（上一版在这里翻过车）：`site-packages` 里没有 `pyproject.toml`，
+    # 也不该有 —— 装好的包里真源是 dist 元数据。上一版把「pyproject 在不在」
+    # 当成外部前提，后果不是「一条红」，是**整轮崩在第 4c 段**：后面二十多段
+    # 一条都跑不到，用户只看到一行 FileNotFoundError。
+    _pj = Path(__file__).resolve().parent.parent / "pyproject.toml"
+    _vinfo = state.get("version") or {}
+    if _pj.is_file():                      # 源码检出：真源是 pyproject
+        _tv = _ver._from_toml(_pj.read_text(encoding="utf-8"))
+        check("pyproject 里有版本号，手写扫描器读得到", bool(_tv), repr(_tv))
+        check("/api/state 的版本号与 pyproject 一致",
+              _vinfo.get("version") == _tv, f"{_vinfo} vs {_tv!r}")
+        _want_src = "checkout"
+    else:                                  # 装好的包：真源是 dist 元数据
+        from importlib import metadata as _md
+        try:
+            _tv = _md.version(_ver.DIST)
+        except Exception:
+            _tv = ""
+        check("装好的包里，真源是 dist 元数据且读得到", bool(_tv), repr(_tv))
+        check("/api/state 的版本号与 dist 元数据一致",
+              _vinfo.get("version") == _tv, f"{_vinfo} vs {_tv!r}")
+        _want_src = "installed"
+    # 对账用**门自己写的样例**：验的是 `_from_toml` 这个函数，与「本机有没有
+    # 那份文件」无关。喂反例，而不是相信注释。
+    _SAMPLE = '[project]\nname = "x"\nversion = "1.2.3"\n\n[tool.x]\nversion = "9.9.9"\n'
+    check("只认 [project] 段：tool.* 里的同名键不算（那是别的工具的版本）",
+          _ver._from_toml(_SAMPLE) == "1.2.3")
+    check("没有 version 就给空串（不猜一个数出来）",
+          _ver._from_toml('[project]\nname = "x"\n') == "")
     try:
         import tomllib as _tl
     except ImportError:            # 3.10：只有手写那条路，它就更得准
@@ -301,22 +326,14 @@ def _run() -> int:
     if _tl is None:
         skip("手写扫描器对账", "3.10 上没有 tomllib，没有可对账的第二个读数")
     else:
-        _real = _tl.loads(_toml).get("project", {}).get("version", "")
-        check("手写扫描器与真解析器（tomllib）读数一致", _tv == _real, f"{_tv!r} vs {_real!r}")
-    # 扫描器唯一的那点技巧：只认 [project] 段。喂一个反例，而不是相信注释
-    check("只认 [project] 段：tool.* 里的同名键不算（那是别的工具的版本）",
-          _ver._from_toml('[project]\nversion = "1.2.3"\n[tool.x]\nversion = "9.9.9"\n')
-          == "1.2.3")
-    check("没有 version 就给空串（不猜一个数出来）",
-          _ver._from_toml('[project]\nname = "x"\n') == "")
-
-    _vinfo = state.get("version") or {}
-    check("/api/state 带着版本号，且与 pyproject 一致",
-          _vinfo.get("version") == _tv, f"{_vinfo} vs {_tv!r}")
+        _real = _tl.loads(_SAMPLE).get("project", {}).get("version", "")
+        check("手写扫描器与真解析器（tomllib）读数一致",
+              _ver._from_toml(_SAMPLE) == _real,
+              f"{_ver._from_toml(_SAMPLE)!r} vs {_real!r}")
     check("来源是三档之一（checkout / installed / unknown）",
           _vinfo.get("source") in ("checkout", "installed", "unknown"), str(_vinfo))
-    check("本节是在源码检出里跑的 → 必须如实说 checkout（号一样、行为可能不一样）",
-          _vinfo.get("source") == "checkout", str(_vinfo))
+    check("来源如实：源码里说 checkout，装好的包里说 installed",
+          _vinfo.get("source") == _want_src, str(_vinfo))
 
     # 单真源门：代码/页面里出现「当前这个号」= 多了一份会漂的真源
     _srcs = [q for q in sorted(Path(__file__).parent.rglob("*"))
