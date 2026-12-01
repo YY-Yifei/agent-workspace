@@ -326,7 +326,7 @@ def _run() -> int:
              for i, line in enumerate(
                  q.read_text(encoding="utf-8", errors="replace").splitlines(), 1)
              if _tv and _tv in line]
-    check("代码/页面里没有版本号字面量（有就是第二份真源，发版那天必漂）",
+    check("代码/页面里没有版本号字面量（有就是第二份真源，发版那天必漂；叙述历史请用「以前」）",
           not _hits, ", ".join(_hits[:6]))
 
     print("[4b] 设置：全系统只有一个设置项 —— aaas-service 地址")
