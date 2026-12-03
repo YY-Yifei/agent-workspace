@@ -402,6 +402,41 @@ def _probe(port: int) -> dict:
             win.evaluate_js("document.querySelector('#setbtn').click()")
             box["prefillAgain"] = win.evaluate_js("document.querySelector('#aaasurl').value")
 
+            # 频道（设置里那一节）。此刻设置面板是**开着**的。
+            #
+            # 为什么这几条必须是真页面：静态断言只能守住「代码里没写什么」
+            # （比如 `value` 恒为空），守不住「画出来是不是那样」——
+            # 抽屉被遮罩挡住、点「管理」没反应、密文项真的把值填进去了，
+            # 这三种在源码里全都看不出来。
+            _wait(win, "document.querySelectorAll('#chanlist .chrow').length > 0", 8)
+            box["chanRows"] = win.evaluate_js(
+                "document.querySelectorAll('#chanlist .chrow').length")
+            box["chanState"] = win.evaluate_js(
+                "(document.querySelector('#chanlist .chrow .st')||{}).textContent||''")
+            box["chanOpened"] = win.evaluate_js(
+                "!!document.querySelector('#chanlist button[data-open]')")
+            win.evaluate_js("document.querySelector('#chanlist button[data-open]').click()")
+            box["chOpen"] = win.evaluate_js(
+                "document.querySelector('#cmask').classList.contains('on')")
+            box["chDisplay"] = win.evaluate_js(
+                "getComputedStyle(document.querySelector('#cmask')).display")
+            box["chFields"] = win.evaluate_js(
+                "document.querySelectorAll('#chfields input[data-k]').length")
+            box["chSecretVals"] = win.evaluate_js(
+                "JSON.stringify(Array.from(document.querySelectorAll("
+                "'#chfields input[data-k]')).filter(function(i){return "
+                "['client_secret','secret','token','aes_key'].indexOf(i.dataset.k)>=0;})"
+                ".map(function(i){return i.value;}))")
+            box["chAtOnly"] = win.evaluate_js("document.querySelector('#chatonly').checked")
+            box["chCbText"] = win.evaluate_js(
+                "document.querySelector('#chcb').textContent")
+            win.evaluate_js("document.querySelector('#chcancel').click()")
+            box["chClosed"] = win.evaluate_js(
+                "!document.querySelector('#cmask').classList.contains('on')")
+            box["maskStillOpen"] = win.evaluate_js(
+                "document.querySelector('#mask').classList.contains('on')")
+
+
             # 对话闸门：面板关掉之后再跑（遮罩开着时不该假装点得到东西）
             win.evaluate_js("window.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape'}))")
             box["gate"] = win.evaluate_js(JS_GATE)
@@ -426,6 +461,11 @@ def _judge(r: dict, box: dict, disk: dict, api: dict) -> list[dict]:
     drag = r.get("drag") or {}
     gear = r.get("gear") or {}
     ver = r.get("ver") or {}
+    # 密文项的值（真 DOM 里读回来的）。读不出来就是 None —— 那时不该算过。
+    try:
+        secvals = json.loads(box.get("chSecretVals") or "[]")
+    except ValueError:
+        secvals = None
     return [
         {"name": "有页面的程序是两栏，中缝有抓手",
          "ok": bool(r.get("hasPane") and r.get("hasGutter"))},
@@ -519,6 +559,30 @@ def _judge(r: dict, box: dict, disk: dict, api: dict) -> list[dict]:
          "ok": r.get("verUnknown") == "版本未知"
                and str(r.get("verRestored") or "").startswith("v"),
          "detail": f"unknown={r.get('verUnknown')!r} restored={r.get('verRestored')!r}"},
+
+        # -- 频道（设置里那一节，第68轮）------------------------------------
+        {"name": "设置页里有「频道」两行（钉钉 / 微信）",
+         "ok": box.get("chanRows") == 2, "detail": str(box.get("chanRows"))},
+        {"name": "状态字说得出「未配置」（不空白，也不假装已连接）",
+         "ok": "未配置" in str(box.get("chanState")),
+         "detail": str(box.get("chanState"))},
+        {"name": "有「管理」可按（不是一行死字）",
+         "ok": box.get("chanOpened") is True},
+        {"name": "点「管理」→ 抽屉真的打开（display 不是 none）",
+         "ok": box.get("chOpen") is True and box.get("chDisplay") == "grid",
+         "detail": f"{box.get('chOpen')} / {box.get('chDisplay')}"},
+        {"name": "抽屉里画出了五个凭据字段",
+         "ok": box.get("chFields") == 5, "detail": str(box.get("chFields"))},
+        {"name": "密文项在真页面里也是空的（三个都在，且全空）",
+         "ok": bool(secvals) and len(secvals) == 3
+               and all(v == "" for v in secvals), "detail": str(secvals)},
+        {"name": "「群里 @ 才回」默认就是勾上的（拍板的那一条）",
+         "ok": box.get("chAtOnly") is True},
+        {"name": "抽屉里写着回调地址该怎么填（不然人不知道往哪填）",
+         "ok": "回调地址" in str(box.get("chCbText")),
+         "detail": str(box.get("chCbText"))[:120]},
+        {"name": "取消能关掉抽屉，设置面板还在（回到上一层，不是整页塌掉）",
+         "ok": box.get("chClosed") is True and box.get("maskStillOpen") is True},
 
         # -- 对话闸门（忙时禁发 / 按得动停止）------------------------------
         *[{"name": n, "ok": ok, "detail": d} for n, ok, d in _judge_gate(box.get("gate") or {})],

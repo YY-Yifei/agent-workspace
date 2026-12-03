@@ -1390,6 +1390,11 @@ def _run() -> int:
           "const val = secret ? '' :" in html, "")
     check("频道状态字来自服务端的 label（界面不自己拼「已连接」）",
           "st.label || st.phase" in html, "")
+    _chsrc2 = (Path(__file__).resolve().parent / "channels" / "__init__.py").read_text(
+        encoding="utf-8")
+    check("status() 不拿渠道名覆盖 label（label 是状态字 —— 真页面探针抓到过一次）",
+          '"label": config.CHANNELS[name]["label"]' not in _chsrc2
+          and '"title": config.CHANNELS[name]["label"]' in _chsrc2, "")
 
     print("[14c] 模型层错误**原样透传** —— 不挑字段、不拼接、不改写")
     # 判据：错误从产生它的那一层到屏幕，只允许一件事 —— 序列化成文本。

@@ -109,7 +109,9 @@ class Manager:
             one = cfg_all.get(name) or {}
             d = st.as_dict()
             d.update({
-                "label": config.CHANNELS[name]["label"],
+                # 渠道名放 title，**别占 label** —— label 是状态字（未配置/已连接），
+                # 覆盖它会让界面上那一行显示成「钉钉 · 还差 5 项」。
+                "title": config.CHANNELS[name]["label"],
                 "enabled": bool(one.get("enabled")),
                 "at_only": bool(one.get("at_only", config.DEFAULT_AT_ONLY)),
                 "pid": str(one.get("pid") or config.DEFAULT_PID),
