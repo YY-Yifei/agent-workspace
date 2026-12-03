@@ -647,6 +647,46 @@ class Link:
                 return self.error
         return "sent"
 
+    def send_turn(self, text: str, images: list[str] | None = None,
+                  wait: float = 20.0, take: float = 5.0) -> dict:
+        """送一句话，并**拿回这一轮的名字**（``turnId``）。给 IM 频道用。
+
+        为什么不改 :meth:`send` 的返回值：页面在用它（返回 ``"sent"`` 三个字符），
+        改它等于把一个已被依赖的形状换掉。这里只多一层包装。
+
+        ``turnId`` 是异步出现的（``send`` 只是排了一次调度，协程里才 ``caller.send``），
+        所以这里等一小会儿。等不到不算失败 —— 票还有事件流那条路可以绑
+        （``channels/bus.py``），返回空串就是「还不知道，靠事件对账」。
+        """
+        r = self.send(text, images=images, wait=wait)
+        if r != "sent":
+            busy = (r == "上一轮还没结束")
+            return {"status": "busy" if busy else "bad", "message": r, "turnId": ""}
+        tid = ""
+        deadline = time.time() + max(0.0, take)
+        while time.time() < deadline:
+            turn = self._turn
+            tid = str(getattr(turn, "turn_id", "") or "") if turn is not None else ""
+            if tid:
+                break
+            time.sleep(0.02)
+        return {"status": "ok", "turnId": tid, "message": ""}
+
+    def wait_idle(self, timeout: float = 60.0) -> bool:
+        """等这一轮跑完（``_busy`` 松开、终态到了）。返回**是否真的等到了**。
+
+        频道要它是因为「同一时刻只有一轮」：下一个人的话得排队。等不到就如实
+        说「还在忙」，而不是硬塞进去变成一句「上一轮还没结束」丢给用户。
+        """
+        deadline = time.time() + max(0.0, timeout)
+        while True:
+            with self._send_lock:
+                if not self._busy and (self._turn is None or self._turn.done):
+                    return True
+            if time.time() >= deadline:
+                return False
+            time.sleep(0.05)
+
     def _out_parts(self, text: str, images) -> tuple:
         """工具结果 → 协议 parts。**图要过和 send() 一样的两道闸。**
 
@@ -1156,6 +1196,20 @@ class Hub:
         if l is None:
             return f"没有程序 {pid}"
         return l.send(text, images=images)
+
+    def send_turn(self, pid: str, text: str, images: list[dict] | None = None) -> dict:
+        """把一句话交给那个程序，并拿回这一轮的名字（给 IM 频道用）。"""
+        l = self.link(pid, create=True)
+        if l is None:
+            return {"status": "bad", "message": f"没有程序 {pid}", "turnId": ""}
+        return l.send_turn(text, images=images)
+
+    def wait_idle(self, pid: str, timeout: float = 60.0) -> bool:
+        """等那个程序当前这一轮跑完。"""
+        l = self.link(pid)
+        if l is None:
+            return True
+        return l.wait_idle(timeout)
 
     def cancel(self, pid: str) -> dict:
         l = self.link(pid)

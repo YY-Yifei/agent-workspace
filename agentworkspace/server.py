@@ -55,6 +55,10 @@ SESSION_IMG_RE = re.compile(
     r"^/api/p/(?P<pid>[a-z][a-z0-9_]*)/session/(?P<sid>s_[0-9a-f]{8})"
     r"/img/(?P<name>[0-9a-f]{16}\.(?:png|jpg|webp|gif))$")
 
+# 频道回调：平台**打进来**的那扇门。放在这里是因为它要早于 Origin 检查 ——
+# 来的不是浏览器，是钉钉/企业微信的服务器，它们不会带 Origin。
+CH_CB_RE = re.compile(r"^/api/channels/(?P<name>[a-z]+)/callback$")
+
 
 class App:
     """四个依赖：内核、智能体池、静态根目录、原生窗口宿主。
@@ -65,6 +69,7 @@ class App:
     runtime = None          # kernel.Runtime
     hub = None              # link.Hub（每个程序一条）
     native = None           # native.NativeHost（原生程序用的进程账本）
+    channels = None         # channels.Manager（钉钉/企业微信：收、发、状态、对账）
     web: Path = Path("web")
 
 
@@ -181,6 +186,17 @@ class Handler(BaseHTTPRequestHandler):
             q = parse_qs(urlsplit(self.path).query)
             pid = (q.get("pid") or [""])[0] or None
             return self._json(rt.llm.usage(pid))
+        if path == "/api/channels":
+            # 两半：**状态**（连上没连上，含证据）与**字段**（脱敏后的取值）。
+            # 密文项永远只有一个 has_secret —— GET 不回明文（见 channels/config.py）。
+            from . import channels as chmod
+
+            if App.channels is None or hub is None:
+                return self._json({"error": "频道未装配"}, 503)
+            return self._json({"channels": App.channels.status(),
+                               "fields": chmod.config.public(hub.root),
+                               "bind": chmod.config.NAMES})
+
         if path == "/api/state":
             # 门只做搬运，**不重新发明** state 的形状：内核多一个字段（比如 devtools），
             # 界面就该收到它。这里曾经逐项挑着搬，于是新增字段静默消失。
@@ -372,6 +388,10 @@ class Handler(BaseHTTPRequestHandler):
         return self._json({"error": "not found", "path": path}, 404)
 
     def do_POST(self) -> None:
+        # 频道回调先分流：那是平台发来的，没有 Origin（也不该有）。
+        m = CH_CB_RE.match(unquote(urlsplit(self.path).path))
+        if m:
+            return self._callback(m.group("name"))
         if not self._origin_ok():
             # 还没读 body 就回绝：HTTP/1.1 是 keep-alive，不关连接的话这段未读的
             # body 会被当成下一个请求行解析（请求走私的经典形态）
@@ -526,6 +546,28 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"status": "ok", "pid": pid, "dev": rt.dev_mode(pid),
                                "message": msg, "functions": sorted(rt.capabilities_of(pid))})
 
+        # 频道凭据：**只属于人**（这里没有对应的工具，理由见 channels/config.py）。
+        if path in ("/api/channels", "/api/channels/test"):
+            from . import channels as chmod
+
+            if App.channels is None or hub is None:
+                return self._json({"error": "频道未装配"}, 503)
+            body = body if isinstance(body, dict) else {}
+            name = str(body.get("name") or "")
+            try:
+                if path == "/api/channels/test":
+                    out = App.channels.test(name)
+                    return self._json({"status": "ok" if out.get("ok") else "bad",
+                                       "message": out.get("message", ""),
+                                       "detail": out.get("detail"),
+                                       "channels": App.channels.status()})
+                one = chmod.config.save(hub.root, name, body)
+            except chmod.config.BadChannel as exc:
+                return self._json({"status": "bad", "error": str(exc)}, 400)
+            # 保存即生效：状态摆正 + 顺手验一次凭据（那是「已连接」唯一诚实的证据）
+            return self._json({"status": "ok", "channel": one,
+                               "channels": App.channels.apply()})
+
         # 设置：全系统唯一一条「改一下就改变内核之外那个东西」的路。
         # 它只属于人 —— 没有对应的工具，所以 agent 走不到这里。
         if path == "/api/settings":
@@ -559,6 +601,52 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"status": msg, "version": rt.version})
 
         return self._json({"error": "not found", "path": path}, 404)
+
+    # -- 频道回调 -------------------------------------------------------
+    def _callback(self, name: str) -> None:
+        """平台打进来：验签 → 解密 → 解析 →（交给小助理）→ 回平台一个状态码。
+
+        **这里没有 Origin 检查**。那一道门挡的是「别的网页替你点按钮」，而来的是
+        钉钉/企业微信的服务器 —— 它们不会带 Origin，也带不了。这道门的锁是各频道
+        自己的验签（``dingtalk.verify`` / ``wecom.parse_xml``），**验不过一律 403**，
+        且有状态可看（``凭据失效``那一档）。
+        """
+        from . import channels as chmod
+
+        mgr = App.channels
+        if mgr is None:
+            return self._json({"error": "频道未装配"}, 503)
+        if name not in chmod.config.NAMES:
+            return self._json({"error": f"没有这个频道：{name}"}, 404)
+        q = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
+        if self.command == "GET":
+            one = chmod.config.get(mgr.root, name)
+            if name == "wecom":
+                ok, plain, why = chmod.wecom.verify_get(one.get("token", ""),
+                                                        one.get("aes_key", ""), q)
+                if not ok:
+                    # 企业微信要看到明文才认为配置成功 —— 所以原因原样回过去
+                    return self._send(403, why.encode("utf-8"),
+                                      "text/plain; charset=utf-8")
+                return self._send(200, plain.encode("utf-8"), "text/plain; charset=utf-8")
+            return self._json({"ok": True, "channel": name,
+                               "message": "钉钉的回调是 POST；GET 只是给人手点一下用的"})
+        length = int(self.headers.get("content-length") or 0)
+        if length > (1 << 20):
+            self.close_connection = True          # 未读 body 不关连接会被当下一个请求行
+            return self._json({"error": "body 太大"}, 413)
+        raw = self.rfile.read(length) if length else b""
+        hdrs = {k.lower(): v for k, v in self.headers.items()}
+        for k, v in q.items():
+            hdrs.setdefault(k.lower(), v)
+        out = mgr.inbound(name, body=raw, query=q, headers=hdrs)
+        code = int(out.get("http") or 200)
+        if name == "wecom":
+            # 企业微信的被动回复：**永远回 "success"**。我们一轮几十秒，早过了它的
+            # 5 秒窗口 —— 答案走主动推送（见 wecom.py 开头第 3 条代价）。
+            return self._send(code, chmod.wecom.reply_xml("", "").encode("utf-8"),
+                              "text/plain; charset=utf-8")
+        return self._json(out, code)
 
     # -- 插件包 ---------------------------------------------------------
     IMPORT_MAX = 64 << 20            # 与 pluginpkg.MAX_TOTAL 同一个量级：
@@ -668,4 +756,13 @@ def serve(runtime, hub, web: Path, port: int = 8777) -> ThreadingHTTPServer:
     httpd.daemon_threads = True
     base = f"http://127.0.0.1:{httpd.server_address[1]}"
     App.native = NativeHost(runtime, base)          # 端口定了，原生程序才知道
+    # 频道：只装事件订阅（对账要在没人点的时候也能跑）+ 把状态摆正。
+    # **不主动连** —— 两家都是「平台打进来」，内核这一侧没有长连接可建；
+    # 唯一能证明「通了」的动作是验一次凭据（换 token），那是 apply/test 的事。
+    from . import channels as chmod
+
+    App.channels = chmod.Manager(runtime, hub, hub.root) if hub is not None else None
+    if App.channels is not None:
+        App.channels.port = httpd.server_address[1]
+        App.channels.start()
     return httpd

@@ -1092,6 +1092,305 @@ def _run() -> int:
           "if (on && inChat)" in _fs and "activeElement.id === 'chattab'" in _fs,
           f"setFold 体 {len(_fs)} 字符")
 
+    print("[14d] 频道（钉钉 / 企业微信）—— 凭据只由人填、密文不回页面、@ 才回")
+
+    # 这一段门分三层，理由与 [14c] 同型：**门必须自己准备它要判的东西**。
+    #   * 算法层：AES 用公开向量（FIPS-197 附录 C），不是「自己和自己对得上」；
+    #   * 判据层：状态机 / 票据 / 解析 / 组句 —— 纯函数，喂进去看吐出来；
+    #   * 接口层：真跑一次 inbound（假 Hub、真 config.json），验「@ 才回 / 去重 /
+    #     验签不过就一句都不投递」——这三条错了会表现为「把别人的话回给别人」。
+    #
+    # 名字一律带 _ch 前缀：`_run` 是一个几千行的函数，函数**中部**的
+    # `import x` / `class X` 会把那个名字变成整个函数的局部变量 ——
+    # 只要它在上面已经用过，就会 UnboundLocalError（第65轮 [4c] 踩过一次，
+    # 这一段的 _FakeHub 撞上了同名的模块级假 Hub，第二次踩）。
+    from hashlib import sha1 as _ch_sha1
+    from shutil import rmtree as _ch_rmtree
+    from tempfile import mkdtemp as _ch_mkdtemp
+    from time import time as _ch_now
+
+    from .channels import Manager as _ChManager
+    from .channels import bus as _cbus
+    from .channels import compose as _ch_compose
+    from .channels import config as _ccfg
+    from .channels import crypto as _ccry
+    from .channels import dingtalk as _cdt
+    from .channels import router as _crt
+    from .channels import state as _cst
+    from .channels import wecom as _cwc
+
+    def _ch_raises(fn):
+        try:
+            fn()
+        except Exception:
+            return True
+        return False
+
+    # ---- 1) 密码学原语：公开向量，不是自洽
+    _ch_k = bytes.fromhex("000102030405060708090a0b0c0d0e0f"
+                          "101112131415161718191a1b1c1d1e1f")
+    _ch_ct = bytes.fromhex("8ea2b7ca516745bfeafc49904b496089")
+    check("AES-256 解得出 FIPS-197 官方向量",
+          _ccry.cbc_decrypt(_ch_k, bytes(16), _ch_ct).hex()
+          == "00112233445566778899aabbccddeeff", "")
+    check("补位不合法就抛（不静默返回半截明文）",
+          _ch_raises(lambda: _ccry.pkcs7_unpad(b"\x00" * 8)), "")
+    check("aes_key 长度不对就抛（43 位 base64 才是 32 字节）",
+          _ch_raises(lambda: _ccry.aes_key_43("abc"))
+          and len(_ccry.aes_key_43("K" * 43)) == 32, "")
+    _ch_sig = _cwc.crypto.wecom_sign("tok", "1700000000", "abc", "ECHO")
+    _ch_want = _ch_sha1(
+        "".join(sorted(["tok", "1700000000", "abc", "ECHO"])).encode()).hexdigest()
+    check("企业微信验签是**字典序** sha1（门里独立算一遍，不是调同一个函数）",
+          _ch_sig == _ch_want, _ch_sig)
+
+    # ---- 2) 配置：密文只在文件里，不进任何响应
+    _ch_root = Path(_ch_mkdtemp(prefix="aw-ch-"))
+    try:
+        _ch_one = _ccfg.normalize("dingtalk", {"client_id": " ak ", "bogus": "x",
+                                               "client_secret": "S3CRET",
+                                               "enabled": True})
+        check("normalize 只收字段表里的键（bogus 被丢掉）",
+              "bogus" not in _ch_one and _ch_one.get("client_id") == "ak",
+              str(_ch_one)[:200])
+        check("没传的项不写（保存一个字段不该把 enabled 顺手重置成 False）",
+              "enabled" not in _ccfg.normalize("dingtalk", {"client_id": "x"}), "")
+        check("at_only 的默认是 True（群里 @ 才回 —— 拍板的那一条）",
+              _ccfg.DEFAULT_AT_ONLY is True
+              and _ccfg.public_one("dingtalk", {}).get("at_only") is True, "")
+
+        _ch_pub = _ccfg.save(_ch_root, "dingtalk",
+                             {"client_id": "cid", "client_secret": "S3CRET",
+                              "token": "TOKENVALUE1", "aes_key": "K" * 43,
+                              "robot_code": "rc", "enabled": True})
+        _ch_pubjson = json.dumps(_ch_pub, ensure_ascii=False)
+        check("公共视图里没有明文 secret，只有 has_secret",
+              _ch_pub["has"]["client_secret"] and "S3CRET" not in _ch_pubjson,
+              _ch_pubjson[:300])
+        _ch_alljson = json.dumps(_ccfg.public(_ch_root), ensure_ascii=False)
+        check("GET 用的那一份（config.public）里两个密文项都不出现",
+              "S3CRET" not in _ch_alljson and "TOKENVALUE1" not in _ch_alljson,
+              _ch_alljson[:300])
+        _ch_raw = json.loads((_ch_root / "config.json").read_text(encoding="utf-8"))
+        check("凭据落在 config.json（运行时读得到、界面读不到）",
+              _ch_raw["channels"]["dingtalk"].get("client_secret") == "S3CRET", "")
+        _ch_pub2 = _ccfg.save(_ch_root, "dingtalk", {"client_id": "cid2"})
+        check("留空 = 不改：只改 client_id 之后 secret 还在",
+              _ch_pub2["has"]["client_secret"]
+              and _ch_pub2["fields"]["client_id"] == "cid2", "")
+        _ch_pub3 = _ccfg.save(_ch_root, "dingtalk", {"clear": ["client_secret"]})
+        check("clear 能明确清掉一项", not _ch_pub3["has"]["client_secret"], "")
+        check("清掉之后就「没配齐」，missing 里点得出那一项",
+              (not _ch_pub3["configured"])
+              and any("Secret" in m for m in _ch_pub3["missing"]),
+              str(_ch_pub3["missing"]))
+
+        # ---- 3) 状态机：已连接必须有证据
+        _ch_st = _cst.State("dingtalk")
+        _ch_st.configure(ready=False, enabled=True)
+        check("字段没填齐 → 未配置（不是「连接中」，也不该标红）",
+              _ch_st.phase == _cst.UNCONFIGURED and _ch_st.phase in _cst.QUIET,
+              _ch_st.phase)
+        _ch_st.configure(ready=True, enabled=False)
+        check("配齐了但人关掉了 → 已停用", _ch_st.phase == _cst.DISABLED, _ch_st.phase)
+        _ch_st.configure(ready=True, enabled=True)
+        check("配齐 + 启用 → 连接中（还没有任何证据，不许说已连接）",
+              _ch_st.phase == _cst.CONNECTING, _ch_st.phase)
+        _ch_st.ok()
+        check("一次成功往返才到「已连接」", _ch_st.phase == _cst.ONLINE, _ch_st.phase)
+        _ch_st.last_ok = _ch_now() - (_cst.STALE + 1)
+        _ch_st.tick()
+        check("太久没有证据 → 自己降回连接中（这就是「必须有证据」）",
+              _ch_st.phase == _cst.CONNECTING, _ch_st.phase)
+        _ch_st.fail("401 Unauthorized", {"http": 401}, denied=True)
+        check("平台明确拒绝 → 凭据失效（再试也没用，要人改）",
+              _ch_st.phase == _cst.DENIED, _ch_st.phase)
+        _ch_st.fail("connection reset")
+        check("一般失败 → 重连中，且给出退避秒数（不是立刻重试）",
+              _ch_st.phase == _cst.BACKOFF and _ch_st.next_retry_in() >= 0, "")
+
+        # ---- 4) 票据：pid + turnId 双命中
+        _ch_b = _cbus.Bus()
+        _ch_t1 = _ch_b.open("assistant", "dingtalk:user:a")
+        _ch_b.tell({"type": "turn.started", "pid": "assistant",
+                    "data": {"turnId": "T1"}})
+        check("turn.started 把票绑到这一轮", _ch_t1.turn_id == "T1", _ch_t1.turn_id)
+        check("别的 pid 的完成事件不结算这张票（否则会把别人的话回出去）",
+              _ch_b.tell({"type": "turn.completed", "pid": "other",
+                          "data": {"turnId": "T1", "text": "别人的回答"}}) == []
+              and not _ch_t1.settled, "")
+        check("同一个 pid、别的 turnId 也不结算（不按 pid 泛化）",
+              _ch_b.tell({"type": "turn.completed", "pid": "assistant",
+                          "data": {"turnId": "T9", "text": "别人的回答"}}) == []
+              and not _ch_t1.settled, "")
+        _ch_got = _ch_b.tell({"type": "turn.completed", "pid": "assistant",
+                              "data": {"turnId": "T1", "text": "你好",
+                                       "status": "completed"}})
+        check("双命中才结算，拿到的正是这一轮的原文",
+              len(_ch_got) == 1 and _ch_got[0][0] is _ch_t1
+              and _ch_got[0][0].text == "你好", str(len(_ch_got)))
+        _ch_t2 = _ch_b.open("assistant", "dingtalk:user:b")
+        _ch_t2.opened = _ch_now() - (_cbus.TTL + 1)
+        check("送进去却没开起来的那张票会过期（要有人被告知）",
+              list(_ch_b.expire()) == [_ch_t2], "")
+
+        # ---- 5) 解析与组句
+        check("对话的键只用 id（昵称会变，id 不会）",
+              _crt.peer_key("dingtalk", "user", "u1") == "dingtalk:user:u1", "")
+        check("会话标题一眼看得出是谁",
+              _crt.title_for("钉钉", "张三", "user") == "钉钉 · 张三", "")
+        _ch_ev = _cdt.parse({"msgId": "m1", "conversationId": "c1",
+                             "conversationType": "2", "msgtype": "text",
+                             "text": {"content": " @小助理 你好 "},
+                             "senderStaffId": "u1", "senderNick": "张三",
+                             "conversationTitle": "产品群",
+                             "sessionWebhook": "https://x/y"})
+        check("群消息没有 isInAtList → 不算 @（宁可少回，不在群里刷屏）",
+              _ch_ev and _ch_ev["at_me"] is False and _ch_ev["kind"] == "room",
+              str(_ch_ev)[:300])
+        check("群消息带 isInAtList → 算 @",
+              _cdt.parse({"msgId": "m2", "conversationId": "c1",
+                          "conversationType": "2", "isInAtList": True,
+                          "msgtype": "text",
+                          "text": {"content": "hi"}})["at_me"] is True, "")
+        check("文本去了首尾空白（钉钉会带前导空格）",
+              _ch_ev["text"] == "@小助理 你好", repr(_ch_ev["text"]))
+        check("回话 body 是钉钉认的那个形状",
+              _cdt.webhook_body("在", ["u1"]) == {"msgtype": "text",
+                                                  "text": {"content": "在"},
+                                                  "at": {"atUserIds": ["u1"]}}, "")
+        _ch_ts = str(int(_ch_now() * 1000))
+        _ch_sign = _ccry.hmac_sha256_b64("K" * 43, _ch_ts + "\n" + "K" * 43)
+        _ch_ok1, _ch_w1 = _cdt.verify({"timestamp": _ch_ts, "sign": _ch_sign}, "K" * 43)
+        check("钉钉的签名用 **aes_key** 当密钥（不是 client_secret）", _ch_ok1, _ch_w1)
+        _ch_ok2, _ch_w2 = _cdt.verify({"timestamp": _ch_ts, "sign": "x"}, "K" * 43)
+        check("签名不对 → 不过，并说清为什么", (not _ch_ok2) and bool(_ch_w2), _ch_w2)
+        check("没有 timestamp / sign → 不过（猜一个位置等于没有验签）",
+              _cdt.verify({}, "K" * 43)[0] is False, "")
+
+        _ch_xml = ("<xml><ToUserName>corp</ToUserName>"
+                   "<FromUserName>zhangsan</FromUserName>"
+                   "<CreateTime>1700000000</CreateTime><MsgType>text</MsgType>"
+                   "<Content> 你好 </Content><MsgId>42</MsgId></xml>")
+        _ch_m = _cwc.parse_xml(_ch_xml)
+        check("企业微信的明文 XML 解析成与钉钉**同构**的那几个字段",
+              _ch_m["channel"] == "wecom" and _ch_m["user_id"] == "zhangsan"
+              and _ch_m["text"] == "你好" and _ch_m["kind"] == "user",
+              str(_ch_m)[:300])
+        check("企业微信只有单聊（自建应用收不到群消息）—— kind 恒为 user",
+              _cwc.parse_xml(_ch_xml)["kind"] == "user", "")
+        check("被动回复回 success（我们不等那 5 秒，答案走主动推送）",
+              _cwc.reply_xml("", "") == "success", "")
+        check("主动推送 body 是企微认的那个形状",
+              _cwc.send_body(100001, "zhangsan", "在") == {
+                  "touser": "zhangsan", "msgtype": "text", "agentid": 100001,
+                  "text": {"content": "在"}}, "")
+
+        _ch_wire = {"code": -32012, "message": "overloaded",
+                    "data": {"reason": "MODEL_OVERLOADED", "retryable": True,
+                             "detail": {"upstream": "rate-limited: 60 rpm"}}}
+        _ch_out = _ch_compose({"status": "failed", "error": _ch_wire})
+        check("IM 里那条失败回执也是原样（四个字段都在）",
+              all(x in _ch_out for x in ("overloaded", "MODEL_OVERLOADED", "true",
+                                         "rate-limited: 60 rpm")), _ch_out[:300])
+        check("被取消的那一轮不回答案，只回一句记号",
+              "取消" in _ch_compose({"status": "cancelled", "text": "答案",
+                                     "retracted": True}), "")
+        check("成功就是模型说的那句话（不加工）",
+              _ch_compose({"status": "completed", "text": "  你好  "}) == "你好", "")
+
+        # ---- 6) 接口层：真跑 inbound（假 Hub、真 config.json）
+        class _ChHub:
+            def __init__(self):
+                self.sent = []
+                self.n = 0
+
+            def switch(self, pid, sid):
+                return {"status": "ok", "sid": sid}
+
+            def new_session(self, pid, title=""):
+                self.n += 1
+                return {"status": "ok", "sid": "s%d" % self.n, "title": title}
+
+            def send_turn(self, pid, text, images=None):
+                self.sent.append((pid, text))
+                return {"status": "ok", "turnId": "T%d" % len(self.sent)}
+
+        class _ChRt:
+            def __init__(self):
+                self.evs = []
+
+            def publish(self, kind, **kw):
+                self.evs.append((kind, kw))
+
+        _ccfg.save(_ch_root, "dingtalk",
+                   {"client_id": "cid", "client_secret": "S3CRET",
+                    "token": "TOKENVALUE1", "aes_key": "K" * 43,
+                    "robot_code": "rc", "enabled": True, "at_only": True})
+        _ch_hub, _ch_rt = _ChHub(), _ChRt()
+        _ch_mgr = _ChManager(_ch_rt, _ch_hub, _ch_root)
+        _ch_cfg = _ccfg.get(_ch_root, "dingtalk")
+        _ch_ts2 = str(int(_ch_now() * 1000))
+        _ch_hdr = {"timestamp": _ch_ts2,
+                   "sign": _ccry.hmac_sha256_b64(_ch_cfg["aes_key"],
+                                                 _ch_ts2 + "\n" + _ch_cfg["aes_key"])}
+
+        def _ch_body(mid, at):
+            return json.dumps({"msgId": mid, "conversationId": "c9",
+                               "conversationType": "2", "isInAtList": at,
+                               "msgtype": "text", "text": {"content": "你好"},
+                               "senderStaffId": "u9", "conversationTitle": "群9",
+                               "sessionWebhook": "https://x/y"},
+                              ensure_ascii=False).encode("utf-8")
+
+        _ch_r1 = _ch_mgr.inbound("dingtalk", body=_ch_body("m1", False),
+                                 headers=_ch_hdr)
+        check("群里没 @ 它 → 不投递，但回 200（回 500 平台会重投成十条）",
+              _ch_r1["status"] == "ignored" and _ch_r1["http"] == 200
+              and not _ch_hub.sent, str(_ch_r1)[:200])
+        _ch_r2 = _ch_mgr.inbound("dingtalk", body=_ch_body("m2", True),
+                                 headers=_ch_hdr)
+        check("@ 了 → 交给小助理（pid 就是拍板的小助理）",
+              _ch_r2["status"] == "ok"
+              and _ch_hub.sent == [("assistant", "你好")], str(_ch_r2)[:200])
+        check("这个对话在 config 之外单独记了映射（一对话一会话）",
+              bool(_ch_mgr.router.lookup("dingtalk:room:c9")), "")
+        _ch_r3 = _ch_mgr.inbound("dingtalk", body=_ch_body("m2", True),
+                                 headers=_ch_hdr)
+        check("同一条 msgId 重投 → 忽略（只投递过一次）",
+              _ch_r3["status"] == "ignored" and len(_ch_hub.sent) == 1,
+              str(_ch_r3)[:200])
+        _ch_r4 = _ch_mgr.inbound("dingtalk", body=_ch_body("m3", True),
+                                 headers={"timestamp": _ch_ts2, "sign": "bad"})
+        check("验签不过 → 403，且一句都不投递",
+              _ch_r4["http"] == 403 and len(_ch_hub.sent) == 1, str(_ch_r4)[:200])
+        check("凭据被拒之后状态是「凭据失效」（不是一直在重试）",
+              _ch_mgr.states["dingtalk"].phase == _cst.DENIED,
+              _ch_mgr.states["dingtalk"].phase)
+    finally:
+        _ch_rmtree(_ch_root, ignore_errors=True)
+
+    # ---- 7) 静态：几条「不许长回去」的边界
+    from .kernel import SERVICES as _ChSERVICES
+    check("SERVICES 里没有 channel 这一项（频道是内核服务，不是插件能力）",
+          not any("chan" in k for k in _ChSERVICES), str(sorted(_ChSERVICES)))
+    from . import pluginpkg as _ChPluginPkg
+    _ch_ppsrc = Path(_ChPluginPkg.__file__).read_text(encoding="utf-8")
+    check("pluginpkg 不认识 channels（凭据不会跟着插件包被导出去）",
+          "channels" not in _ch_ppsrc, "")
+    _ch_srv = (Path(__file__).resolve().parent / "server.py").read_text(encoding="utf-8")
+    _ch_cbpos = _ch_srv.find("CH_CB_RE.match(unquote")
+    _ch_ogpos = _ch_srv.find("if not self._origin_ok():")
+    check("回调分流排在 Origin 检查**之前**（平台发送方不带 Origin，放后面永远 403）",
+          0 <= _ch_cbpos < _ch_ogpos,
+          "callback@%d origin@%d" % (_ch_cbpos, _ch_ogpos))
+    check("GET /api/channels 走的是脱敏视图（config.public），不是 config.load",
+          "chmod.config.public(hub.root)" in _ch_srv, "")
+    check("界面上密文项的 value 恒为空（明文从不回页面）",
+          "const val = secret ? '' :" in html, "")
+    check("频道状态字来自服务端的 label（界面不自己拼「已连接」）",
+          "st.label || st.phase" in html, "")
+
     print("[14c] 模型层错误**原样透传** —— 不挑字段、不拼接、不改写")
     # 判据：错误从产生它的那一层到屏幕，只允许一件事 —— 序列化成文本。
     # 以前 errText 写 `e.message || e.code`：data.reason / retryable / detail 全丢，

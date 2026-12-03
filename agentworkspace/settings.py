@@ -124,6 +124,15 @@ def _write(root: Path, cfg: dict) -> None:
         raise
 
 
+def write(root: Path, cfg: dict) -> None:
+    """把整份 ``config.json`` 原子落盘 —— **唯一**的写入口。
+
+    公开它是因为 ``channels/config.py`` 也要写同一个文件（频道凭据在那里）。
+    两个模块各写一份原子写，等于有两处「半份文件」的可能；这里只留一处。
+    """
+    _write(root, cfg)
+
+
 def save_url(root: Path, url: str) -> str:
     """把校验过的地址写进 ``config.json``（原子写，其它键原样保留）。"""
     url = normalize(url)

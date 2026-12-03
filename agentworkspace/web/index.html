@@ -381,6 +381,35 @@
     background:var(--bg);color:var(--dim);font:inherit;font-size:13px;cursor:pointer}
   .seg button:hover{color:var(--ink);border-color:var(--dim)}
   .seg button.on{background:var(--bubble);border-color:var(--accent);color:var(--ink)}
+  /* 频道：把钉钉/微信接给小助理。这一块只放**状态一行 + 管理** —— 凭据有五六个
+     字段，摊在设置页里会把「外观 / 地址」挤下去。点开是一个抽屉：还是这一页，
+     不新开「设置中心」（设置只有一页，这条从第一版立到现在）。 */
+  .chan{border-top:1px solid var(--line);padding-top:12px;display:flex;
+    flex-direction:column;gap:8px}
+  .chrow{display:flex;align-items:center;gap:9px;font-size:13px;padding:7px 9px;
+    border:1px solid var(--line);border-radius:10px;background:var(--bg)}
+  .chrow .nm{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;
+    white-space:nowrap}
+  .chrow .st{font-size:11px;color:var(--dim);white-space:nowrap;max-width:52%;
+    overflow:hidden;text-overflow:ellipsis}
+  .chrow .st.ok{color:var(--ok)} .chrow .st.bad{color:var(--bad)}
+  .chrow .dot{width:7px;height:7px;border-radius:50%;background:var(--dim);flex:0 0 7px}
+  .chrow .dot.ok{background:var(--ok)} .chrow .dot.bad{background:var(--bad)}
+  .chrow button{height:26px;padding:0 10px;border-radius:8px;border:1px solid var(--line);
+    background:var(--panel);color:var(--ink);font:inherit;font-size:12px;cursor:pointer;
+    flex:0 0 auto}
+  .chrow button:hover{border-color:var(--accent);color:var(--accent)}
+  /* 频道抽屉：与设置同一套骨架（#cmask/.dlg），层级比 #mask 高一级 ——
+     它是设置里那一行「管理」展开的样子，关掉就回到设置。 */
+  #cmask{position:fixed;inset:0;background:rgba(0,0,0,.42);display:none;
+    place-items:center;z-index:42}
+  #cmask.on{display:grid}
+  #cmask .dlg{width:520px}
+  #cmask .chk{display:flex;flex-direction:row;align-items:center;gap:7px;font-size:12px;
+    color:var(--dim);cursor:pointer}
+  #cmask .chk input{width:14px;height:14px;margin:0;accent-color:var(--accent)}
+  #cmask .cb{font-size:11px;color:var(--dim);line-height:1.5;word-break:break-all;
+    white-space:pre-wrap}
   /* 插件包：这一块不是「设置」，是「搬进搬出」。所以它和上面两项之间有一道线，
      而它自己的按钮**不走**「保存并重连」—— 导出/导入做了就做了，没有「取消」
      这一说（取消只还原外观预览）。 */
@@ -477,6 +506,13 @@
       <input id="aaasurl" spellcheck="false" autocomplete="off"
              placeholder="ws://localhost:8888/">
     </label>
+    <div class="chan">
+      <div class="field">
+        <span>频道（把钉钉 / 微信接给小助理）</span>
+        <div id="chanlist"></div>
+      </div>
+      <div class="hint" id="chanmsg"></div>
+    </div>
     <div class="pkg">
       <div class="field">
         <span>导出插件</span>
@@ -508,6 +544,23 @@
     <div class="acts">
       <button type="button" id="setcancel">取消</button>
       <button type="submit" class="p" id="setsave">保存并重连</button>
+    </div>
+  </form>
+</div>
+<div id="cmask" aria-hidden="true">
+  <form class="dlg" id="chform">
+    <div class="dhd"><h3 id="chtitle">频道</h3><span class="ver" id="chstate"></span></div>
+    <div class="hint" id="chwhy"></div>
+    <div id="chfields"></div>
+    <label class="chk" for="chen"><input type="checkbox" id="chen"> 启用（保存后生效）</label>
+    <label class="chk" for="chatonly"><input type="checkbox" id="chatonly">
+      群里 @ 才回（不 @ 就不说话）</label>
+    <div class="cb" id="chcb"></div>
+    <div class="hint" id="chmsg"></div>
+    <div class="acts">
+      <button type="button" id="chtest">测一下凭据</button>
+      <button type="button" id="chcancel">取消</button>
+      <button type="submit" class="p" id="chsav">保存</button>
     </div>
   </form>
 </div>
@@ -1961,6 +2014,8 @@ function on(ev) {
       setPhase(pid, 'started');
       break;
     }
+    case 'channel.state':
+      onChannelState(d); break;
     case 'message.delta':
       curIt(pid).text += (d.text || ''); break;
     case 'call.ready': {
@@ -2138,6 +2193,141 @@ async function syncAgents() {
 }
 
 /* ------------------------------------------------------------------ 设置 */
+/* ------------------------------------------------------------------ 频道 */
+/* 频道把 IM 接给小助理。设置页里只显示**状态一行 + 管理**：凭据有五六个字段，
+   摊开会把「外观 / 地址」挤出视野。点开是抽屉（还是这一页）。
+
+   三条纪律照抄服务端，不在界面上重新发明：
+     * 密文项**只显示「已填写」**，值永远不回页面（留空 = 不改）；
+     * 状态字来自 /api/channels 的 label，界面不自己拼「已连接」；
+     * 「测一下」= 本地回环（只问平台认不认这个凭据），**不真发消息给人的朋友**。 */
+let CH = null;      // {channels:{name: 状态项}, fields:{name: 脱敏字段}}
+let chCur = '';     // 抽屉里正在改的那个频道
+
+const PHASE_CLS = { online: 'ok', backoff: 'bad', denied: 'bad' };
+
+async function loadChannels() {
+  const r = await fetch('/api/channels').then((x) => x.json()).catch(() => null);
+  CH = (r && r.channels) ? r : null;
+  paintChannels();
+}
+
+function paintChannels() {
+  const box = $('#chanlist');
+  if (!box) return;
+  if (!CH) { box.innerHTML = '<div class="hint">频道没装配（内核没起来？）</div>'; return; }
+  box.innerHTML = Object.entries(CH.channels || {}).map(([name, st]) => {
+    const f = (CH.fields || {})[name] || {};
+    const cls = PHASE_CLS[st.phase] || '';
+    const tail = st.error ? ` · ${st.error}`
+      : (st.configured ? '' : ` · 还差 ${(st.missing || []).length} 项`);
+    return `<div class="chrow" data-name="${esc(name)}">
+      <i class="dot ${cls}" aria-hidden="true"></i>
+      <span class="nm">${esc(f.label || name)}</span>
+      <span class="st ${cls}" title="${esc(st.error || '')}">${esc(st.label || st.phase)}${esc(tail)}</span>
+      <button type="button" data-open="${esc(name)}">管理</button>
+    </div>`;
+  }).join('') || '<div class="hint">没有可配的频道</div>';
+}
+
+function openChannel(name) {
+  const st = ((CH && CH.channels) || {})[name] || {};
+  const f = ((CH && CH.fields) || {})[name] || {};
+  chCur = name;
+  $('#chtitle').textContent = f.label || name;
+  $('#chstate').textContent = st.label || '';
+  $('#chwhy').textContent = st.configured ? ''
+    : `还差：${(st.missing || []).join('、') || '（未配置）'}`;
+  $('#chen').checked = !!st.enabled;
+  $('#chatonly').checked = st.at_only !== false;
+  const keys = Object.keys(f.fields || {});
+  const secretKeys = f.secret_keys || [];
+  $('#chfields').innerHTML = keys.map((k) => {
+    const secret = secretKeys.includes(k);
+    const has = (f.has || {})[k];
+    /* 密文项**不填已存值**（服务端根本不下发），占位符说明「留空 = 不改」。
+       这不是懒：把 secret 送下来一次，它就会停在 devtools / 内存 / 截图里。 */
+    const ph = secret ? (has ? '已填写（留空 = 不改）' : '还没填') : '';
+    const val = secret ? '' : ((f.fields || {})[k] || '');
+    return `<label>${esc((f.field_labels || {})[k] || k)}
+      <input data-k="${esc(k)}" spellcheck="false" autocomplete="off"
+             placeholder="${esc(ph)}" value="${esc(val)}"></label>`;
+  }).join('');
+  const cb = st.callback || {};
+  $('#chcb').textContent = cb.path
+    ? `回调地址（填到平台后台）：${(cb.local || [])[0] || cb.path}\n${cb.note || ''}`
+    : '';
+  $('#chmsg').textContent = '';
+  $('#cmask').classList.add('on');
+  $('#cmask').setAttribute('aria-hidden', 'false');
+}
+
+function closeChannel() {
+  $('#cmask').classList.remove('on');
+  $('#cmask').setAttribute('aria-hidden', 'true');
+  chCur = '';
+}
+
+function chHint(text, cls) {
+  const el = $('#chmsg');
+  if (!el) return;
+  el.textContent = text || '';
+  el.className = 'hint' + (cls ? ' ' + cls : '');
+}
+
+async function saveChannel(e) {
+  if (e) e.preventDefault();
+  if (!chCur) return;
+  const body = { name: chCur, enabled: $('#chen').checked,
+                 at_only: $('#chatonly').checked };
+  for (const inp of $('#chfields').querySelectorAll('input[data-k]')) {
+    const v = inp.value.trim();
+    if (v) body[inp.dataset.k] = v;      // 留空 = 不改（密文项永远留空）
+  }
+  const btn = $('#chsav');
+  btn.disabled = true;
+  chHint('保存中…');
+  const r = await fetch('/api/channels', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  }).then((x) => x.json()).catch((err) => ({ status: 'bad', error: String(err) }));
+  btn.disabled = false;
+  if (!r || r.status !== 'ok') { chHint((r && r.error) || '保存失败', 'bad'); return; }
+  await loadChannels();
+  const now = ((CH && CH.channels) || {})[chCur] || {};
+  chHint(`已保存 · ${now.label || ''}${now.error ? '：' + now.error : ''}`,
+    now.error ? 'bad' : 'ok');
+  $('#chwhy').textContent = now.configured ? '' : `还差：${(now.missing || []).join('、')}`;
+}
+
+async function testChannel() {
+  if (!chCur) return;
+  const btn = $('#chtest');
+  btn.disabled = true;
+  chHint('正在问平台：认不认这个凭据…');
+  const r = await fetch('/api/channels/test', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ name: chCur }),
+  }).then((x) => x.json()).catch((err) => ({ status: 'bad', error: String(err) }));
+  btn.disabled = false;
+  if (!r) { chHint('没有响应', 'bad'); return; }
+  chHint(r.message || (r.status === 'ok' ? '凭据有效' : '凭据无效'),
+    r.status === 'ok' ? 'ok' : 'bad');
+  await loadChannels();
+}
+
+/* 事件总线推来的状态：**只改那一行**，不整页重拉 —— 状态是低频信号，
+   每次变化都 fetch 一次会把「已连接」变成一条不断震动的线。 */
+function onChannelState(d) {
+  if (!CH || !d || !d.name) return;
+  CH.channels = CH.channels || {};
+  CH.channels[d.name] = d;
+  paintChannels();
+  if (chCur === d.name && $('#cmask').classList.contains('on')) {
+    $('#chstate').textContent = d.label || '';
+  }
+}
+
 /* 设置有两项：**连哪个道**（aaas-service 地址）与**什么外观**（深/浅）。
    两项都属于整个工作台 —— 所以放在左下角，不混进程序那一列。 */
 
@@ -2350,6 +2540,7 @@ function openSettings() {
   setHint('');
   paintConn();
   paintVersion();          // 版本是「打开就能看见」的东西，不等下一次 state
+  loadChannels();          // 频道状态是**现读的**：它可能刚被平台打过一次
   $('#aaasurl').focus();
   $('#aaasurl').select();
 }
@@ -2397,6 +2588,16 @@ async function saveSettings(e) {
 $('#themeseg').addEventListener('click', (e) => {
   const b = e.target.closest('button[data-theme-pref]');
   if (b) applyTheme(b.dataset.themePref);
+});
+$('#chanlist').addEventListener('click', (e) => {
+  const b = e.target.closest('button[data-open]');
+  if (b) openChannel(b.dataset.open);
+});
+$('#chcancel').onclick = closeChannel;
+$('#chtest').onclick = testChannel;
+$('#chform').onsubmit = saveChannel;
+$('#cmask').addEventListener('click', (e) => {
+  if (e.target.id === 'cmask') closeChannel();
 });
 $('#setcancel').onclick = closeSettings;
 $('#setform').onsubmit = saveSettings;
