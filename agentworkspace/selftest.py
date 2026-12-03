@@ -1412,11 +1412,144 @@ def _run() -> int:
         check("这个对话在 config 之外单独记了映射（一对话一会话）",
               bool(_ch_mgr.router.lookup("wechat:user:u1")), "")
         _ch_before = len(_ch_hub.sent)
+        _ch_mgr.start()                    # 投递现在在**自己的线程**上，所以得等它
         _ch_mgr._on_message("wechat", _ch_msg)
         _ch_mgr._on_message("wechat", _ch_msg)
+        _ch_mgr.wait_idle(5.0)
         check("同一条 msgId 重投 → 只投递一次（平台会重投，不去重就是十条一样的消息）",
               len(_ch_hub.sent) == _ch_before + 1, str(_ch_hub.sent))
         _ch_mgr.stop()
+
+        # ---- 9) 票据必须绑在**这一轮**上（第70轮的真 bug：除第一条外钉钉全没回复）
+        #
+        # 真日志（logs/events.jsonl）给出的链子：票据绑了一个**已经结束**的 turnId，
+        # 于是 turn.completed 双命中永远对不上，只能等 300 秒 TTL —— 用户看到的就是
+        # 「第一条有回复，后面全没有」。门就从那个错的地方开始摆：
+        from .link import new_turn_id as _ch_nti
+
+        class _ChTurn:
+            def __init__(self, tid: str):
+                self.turn_id = tid
+                self.done = True
+
+        _ch_prev = _ChTurn("T1")
+        check("上一轮的名字不能当成这一轮的（同一个对象 → 空串）",
+              _ch_nti(_ch_prev, _ch_prev) == "" and _ch_nti(_ch_prev, None) == "", "")
+        check("新的一轮才认它自己的名字", _ch_nti(_ch_prev, _ChTurn("T2")) == "T2", "")
+        _ch_lsrc = (Path(__file__).parent / "link.py").read_text(encoding="utf-8")
+        _ch_st = _ch_lsrc.split("def send_turn", 1)[-1].split("def wait_idle", 1)[0]
+        check("send_turn 走 new_turn_id，不再直接读 self._turn 的 turn_id",
+              "new_turn_id(prev" in _ch_st and 'getattr(turn, "turn_id"' not in _ch_st,
+              _ch_st[:200])
+
+        _cb = _cbus.Bus()
+        _cb.tell({"type": "turn.completed", "pid": "assistant",
+                  "data": {"turnId": "T1", "status": "completed", "text": "上一轮"}})
+        _cbt = _cb.open("assistant", "k")
+        _cbt.turn_id = "T1"                # 旧投递代码就是这样把过期 id 写上来的
+        _cb.tell({"type": "turn.started", "pid": "assistant", "data": {"turnId": "T2"}})
+        check("票绑在一个**已经结束**的轮上 → 下一轮开始时改绑（这一层自己站住）",
+              _cbt.turn_id == "T2", _cbt.turn_id)
+        _cbgot = _cb.tell({"type": "turn.completed", "pid": "assistant",
+                           "data": {"turnId": "T2", "status": "completed", "text": "这一轮"}})
+        check("改绑之后就能被那一轮结算（不再等 300 秒 TTL）",
+              len(_cbgot) == 1 and _cbgot[0][0] is _cbt
+              and _cbgot[0][1]["text"] == "这一轮", str(_cbgot)[:200])
+
+        _cb2 = _cbus.Bus()
+        _cbt2 = _cb2.open("assistant", "k")
+        _cbt2.turn_id = "T9"
+        check("双命中仍然守着：别的轮完成结算不了这张票（防「把 A 的话回给 B」）",
+              _cb2.tell({"type": "turn.completed", "pid": "assistant",
+                         "data": {"turnId": "T8", "status": "completed",
+                                  "text": "别人的"}}) == [], "")
+        _cb3 = _cbus.Bus()
+        _cbt3 = _cb3.open("assistant", "k")
+        _cbt3.turn_id = "T7"
+        _cbgot3 = _cb3.tell({"type": "turn.failed", "pid": "assistant",
+                             "data": {"turnId": "T7",
+                                      "error": {"code": -32012, "message": "overloaded"}}})
+        check("带 turnId 的 turn.failed 也能结算（否则票要挂满 TTL 才说「没等到」）",
+              len(_cbgot3) == 1 and _cbgot3[0][0].status == "failed", str(_cbgot3)[:200])
+
+        class _ChHubStale(_ChHub):
+            """模拟第70轮的坏投递：send_turn 带回**上一轮**的名字。"""
+
+            def send_turn(self, pid, text, images=None):
+                self.sent.append((pid, text))
+                return {"status": "ok", "turnId": "T_OLD"}
+
+        class _ChChan:
+            name = "wechat"
+
+            def __init__(self):
+                self.out = []
+
+            def send_text(self, msg, text):
+                self.out.append(str(text))
+                return True, {"http": 200}
+
+        _ch_hub3 = _ChHubStale()
+        _ch_mgr3 = _ChManager(_ChRt(), _ch_hub3, _ch_root)
+        _ch_chan = _ChChan()
+        _ch_mgr3.chans["wechat"] = _ch_chan
+        _ch_mgr3.bus.tell({"type": "turn.completed", "pid": "assistant",
+                           "data": {"turnId": "T_OLD", "status": "completed",
+                                    "text": "上一轮"}})
+        _ch_msg3 = {"text": "第二句", "kind": "user", "peer_id": "u3", "display": "张三",
+                    "user_id": "u3", "msg_id": "w9", "reply_token": "ct"}
+        _ch_mgr3._deliver("wechat", _ch_msg3)
+        _ch_tick = _ch_mgr3.bus.pending()[0]
+        check("投递带回来的名字写进票据（正常路径）", _ch_tick.turn_id == "T_OLD",
+              _ch_tick.turn_id)
+        _ch_mgr3.bus.tell({"type": "turn.started", "pid": "assistant",
+                           "data": {"turnId": "T_NEW"}})
+        check("过期的名字在下一轮开始时被改掉（自愈，不指望投递侧永远对）",
+              _ch_tick.turn_id == "T_NEW", _ch_tick.turn_id)
+        _ch_end = _ch_mgr3.bus.tell({"type": "turn.completed", "pid": "assistant",
+                                     "data": {"turnId": "T_NEW", "status": "completed",
+                                              "text": "这一轮的回答"}})
+        if _ch_end:
+            _ch_mgr3._reply(*_ch_end[0])
+        check("这一轮的回答真的发回了那个会话（就是用户没收到的那一句）",
+              _ch_chan.out == ["这一轮的回答"], str(_ch_chan.out))
+        _ch_mgr3.stop()
+
+        _ch_mgr4 = _ChManager(_ChRt(), _ChHub(), _ch_root)
+        _ch_mgr4._on_message("wechat", {"text": "第三句", "kind": "user",
+                                        "peer_id": "u4", "msg_id": "w11"})
+        check("频道读线程上只入队、不投递（钉钉只等 3 秒 ack，读线程不能停在那儿）",
+              _ch_mgr4._inbox.qsize() == 1 and _ch_mgr4.wait_idle(0.05) is False, "")
+        _ch_mgr4.stop()
+
+        # 最强的一条：在**真 Link** 上跑 send_turn（`send` 换成假的，其余全是真的）。
+        # 修复前这里会拿到上一轮的名字 —— 那就是「只有第一条消息有回复」的根。
+        from .link import Link as _ChLink
+
+        class _ChTurnX:
+            def __init__(self, tid):
+                self.turn_id = tid
+                self.done = False
+
+        _ch_live = _ChLink(_ChRt(), _ch_root, {}, "assistant")   # 从不 start()：无线程
+        _ch_live._turn = _ChTurnX("T_A")                          # 上一轮（已结束）
+        _ch_new = _ChTurnX("T_B")
+
+        def _ch_fake_send(text, images=None, wait=0.0):
+            # 模拟真实现：`send` 只是排一次调度，协程里才把 `_turn` 换成新的一轮。
+            threading.Timer(0.02, lambda: setattr(_ch_live, "_turn", _ch_new)).start()
+            return "sent"
+
+        _ch_live.send = _ch_fake_send        # type: ignore[assignment]
+        _ch_got = _ch_live.send_turn("第二句", take=1.0)
+        check("真 Link：第二次 send_turn 拿到的是**这一轮**的名字（修复前是 T_A）",
+              _ch_got["turnId"] == "T_B" and _ch_got["status"] == "ok", str(_ch_got))
+        _ch_live2 = _ChLink(_ChRt(), _ch_root, {}, "assistant")
+        _ch_live2._turn = _ChTurnX("T_A")
+        _ch_live2.send = lambda text, images=None, wait=0.0: "sent"   # 换不上去
+        _ch_got2 = _ch_live2.send_turn("没法开的一轮", take=0.1)
+        check("等不到新的一轮就返回空串（让事件流去绑，**绝不**拿上一轮的充数）",
+              _ch_got2["turnId"] == "", str(_ch_got2))
 
         # 盘上没有 token → 仍然「待扫码」；写上 token → 不再是
         _ch_mgr2 = _ChManager(_ChRt(), _ChHub(), _ch_root)

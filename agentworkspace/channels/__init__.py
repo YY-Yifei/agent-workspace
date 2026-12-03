@@ -29,6 +29,8 @@
 
 from __future__ import annotations
 
+import logging
+import queue as queuemod
 import threading
 import time
 from collections import OrderedDict
@@ -42,6 +44,8 @@ from .dingtalk import DingTalk
 from .wechat import WeChat
 
 SEEN_MAX = 4096          # 去重表：最近这么多条 msg_id（平台会重投）
+BUSY_WAIT = 180.0        # 「上一轮还没结束」时最多等多久再送（秒）
+BUSY_STEP = 5.0          # 每一小步等多久（等得到就立刻试）
 RESTART_LIMIT = 3        # 一条频道反复起不来多少次之后停在退避（等人看）
 
 
@@ -82,8 +86,13 @@ class Manager:
         self._lock = threading.Lock()
         self._queue = None
         self._thread: Optional[threading.Thread] = None
+        # 投递队列：频道读线程只做「去重 + 入队」，慢活（开会话 / 等上一轮 /
+        # send_turn 最长 25 秒）在这里跑。原因见 ``_on_message`` 的注释。
+        self._inbox: "queuemod.Queue" = queuemod.Queue()
+        self._worker: Optional[threading.Thread] = None
         self._stop = threading.Event()
         self._live = False
+        self.log = logging.getLogger("aw.channels")
 
     # ---------------------------------------------------------------- 起停
     def start(self) -> None:
@@ -95,6 +104,11 @@ class Manager:
         self._queue = self.rt.subscribe()
         self._thread = threading.Thread(target=self._loop, name="aw-channels", daemon=True)
         self._thread.start()
+        # 投递线程：钉钉 Stream 只等 3 秒的 ack，读线程一停平台就重投、
+        # 重投多了直接断连。所以「送话给小助理」这件事不能占着读线程。
+        self._worker = threading.Thread(target=self._deliver_loop,
+                                        name="aw-channels-send", daemon=True)
+        self._worker.start()
 
     def stop(self) -> None:
         self._stop.set()
@@ -106,6 +120,9 @@ class Manager:
                 self.rt.unsubscribe(q)
             except Exception:              # 停不掉一条订阅不该挡住退出
                 pass
+        for t in (self._thread, self._worker):
+            if t is not None and t.is_alive() and t is not threading.current_thread():
+                t.join(2.0)
         self._live = False
 
     # ---------------------------------------------------------------- 配置生效
@@ -316,16 +333,52 @@ class Manager:
         return False
 
     def _on_message(self, name: str, msg: dict) -> None:
-        """频道叫我们：一条消息到了（**已经在频道那条线程上**，所以要快）。"""
+        """频道叫我们：一条消息到了（**已经在频道那条线程上**，所以要快）。
+
+        **这里只去重 + 入队。** 投递是慢活：要开会话、要等上一轮、``send_turn``
+        自己有 20+5 秒的上限。原来它就跑在这条线程上 —— 而本模块的 docstring
+        一直写着「读循环只做解析 + ack + 入队」。钉钉只等 3 秒的 ack，读线程被
+        占住时平台会重投（去重挡得住）再断连（挡不住）。所以照文档说的做。
+        """
         st = self.states.get(name)
         if st is not None and st.ok():
             self.publish(name)
         if self._seen_before(str(msg.get("msg_id") or "")):
             return
+        if self._stop.is_set():
+            return
+        self._inbox.put((name, msg))
+
+    def _deliver_loop(self) -> None:
+        """投递线程：一条一条来（**顺序就是消息到达的顺序**）。"""
+        while not self._stop.is_set():
+            try:
+                name, msg = self._inbox.get(timeout=0.5)
+            except queuemod.Empty:
+                continue
+            try:
+                self._work(name, msg)
+            except Exception as exc:          # noqa: BLE001 - 一条坏消息不该停掉队列
+                self.log.warning("投递失败：%s", exc)
+            finally:
+                self._inbox.task_done()
+
+    def _work(self, name: str, msg: dict) -> None:
         if not basemod.msg_text(msg):
-            self.send_back(name, msg, f"现在只认文字消息（这条是 {msg.get('msgtype') or '它看不懂的类型'}）。")
+            self.send_back(name, msg,
+                           f"现在只认文字消息（这条是 {msg.get('msgtype') or '它看不懂的类型'}）。")
             return
         self._deliver(name, msg)
+
+    def wait_idle(self, timeout: float = 5.0) -> bool:
+        """等投递队列清空（门用它把「异步」变成「确定的」）。"""
+        deadline = time.time() + max(0.0, timeout)
+        while True:
+            if not getattr(self._inbox, "unfinished_tasks", 0):
+                return True
+            if time.time() >= deadline:
+                return False
+            time.sleep(0.02)
 
     def _deliver(self, name: str, msg: dict) -> dict:
         """把这一句交给小助理：一对话一会话，开票，投递。"""
@@ -343,17 +396,39 @@ class Manager:
             return {"status": "bad", "message": why}
         ticket = self.bus.open(pid, key)
         ticket.extra = {"msg": msg, "channel": name}
-        res = self.hub.send_turn(pid, msg["text"])
+        res = self._send_with_retry(pid, msg["text"])
         if res.get("status") != "ok":
             why = res.get("message") or "送不进去"
             self.bus.cancel(ticket, why)
             self.send_back(name, msg, f"这条没能送进去：{why}")
             return {"status": "bad", "message": why}
-        if res.get("turnId"):
+        # **不覆盖事件流已经绑好的**：``turn.started`` 是从平台真真过来的事实，
+        # 比这里「送进去时顺手带回的名字」更可信。原来无条件写，等于把一条
+        # 正确的绑定冲掉（第70轮就是这样把票钉死在上一轮上的）。
+        if res.get("turnId") and not ticket.turn_id:
             ticket.turn_id = str(res["turnId"])
         return {"status": "ok", "sid": got.get("sid", ""),
                 "created": bool(got.get("created")),
                 "message": "已交给小助理，回答会发回这个会话"}
+
+    def _send_with_retry(self, pid: str, text: str) -> dict:
+        """投递；「上一轮还没结束」就**等一等再送**，而不是立刻回一句拒绝。
+
+        判据：人在 IM 里连发两句是常态，而小助理一轮可能跑几十秒。原来的行为是
+        立刻回一句「上一轮还没结束」—— 那句系统提示会把第二条真正的问题淹掉。
+        等有上限（``BUSY_WAIT``），等不到才如实说；而且这里已经不在频道读线程上，
+        所以等得起。
+        """
+        res = self.hub.send_turn(pid, text)
+        waited = 0.0
+        while str(res.get("status") or "") == "busy" and waited < BUSY_WAIT:
+            step = min(BUSY_STEP, BUSY_WAIT - waited)
+            idle = getattr(self.hub, "wait_idle", None)
+            if idle is None or not idle(pid, step):
+                time.sleep(step)
+            waited += step
+            res = self.hub.send_turn(pid, text)
+        return res
 
     # ---------------------------------------------------------------- 对账
     def _loop(self) -> None:

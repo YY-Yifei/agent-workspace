@@ -176,6 +176,22 @@ def _backoff(attempt: int) -> float:
 _SerialExecutor = bridge.SerialExecutor
 
 
+def new_turn_id(prev, cur) -> str:
+    """这一轮的名字 —— 只有 ``cur`` 是**另一轮**时才认。
+
+    第70轮的真 bug 就出在这儿：``self._turn`` 在一轮结束后**从不清零**，
+    而 ``send_turn`` 原来判的是「``self._turn`` 有没有 turn_id」。于是从第二条
+    消息起，它**立刻**返回上一轮的名字，票于是绑在一个已经结束的轮上 ——
+    ``turn.completed`` 永远对不上，只能等 300 秒 TTL 说一句「没等到结果」。
+    表现就是用户看到的那句：**只有第一条消息有回复**。
+
+    所以「等一个 turn_id 出现」不够，得先问一句「它还是刚才那个对象吗」。
+    """
+    if cur is None or cur is prev:
+        return ""
+    return str(getattr(cur, "turn_id", "") or "")
+
+
 class Link:
     """一条通往道的连接 —— 属于**某一个程序**。生命周期：易失。"""
 
@@ -658,16 +674,18 @@ class Link:
         所以这里等一小会儿。等不到不算失败 —— 票还有事件流那条路可以绑
         （``channels/bus.py``），返回空串就是「还不知道，靠事件对账」。
         """
+        # 送之前的那一轮：它可能已经结束，但它的名字**不属于**这一次。
+        # 见 ``new_turn_id`` 的注释 —— 这正是第70轮「只有第一条有回复」的根。
+        prev = self._turn
         r = self.send(text, images=images, wait=wait)
         if r != "sent":
             busy = (r == "上一轮还没结束")
             return {"status": "busy" if busy else "bad", "message": r, "turnId": ""}
         tid = ""
         deadline = time.time() + max(0.0, take)
-        while time.time() < deadline:
-            turn = self._turn
-            tid = str(getattr(turn, "turn_id", "") or "") if turn is not None else ""
-            if tid:
+        while True:
+            tid = new_turn_id(prev, self._turn)
+            if tid or time.time() >= deadline:
                 break
             time.sleep(0.02)
         return {"status": "ok", "turnId": tid, "message": ""}
@@ -810,7 +828,8 @@ class Link:
                 elif kind == "message.completed":
                     pass
         except Exception as exc:
-            self._emit("turn.failed", {"error": _raw_error(exc)})
+            # 带上 turnId：票据能凭它结算成 failed，不用挂满 TTL 才说一句「没等到」。
+            self._emit("turn.failed", {"turnId": tid, "error": _raw_error(exc)})
         final = await turn.end()
         text_out = "".join(parts) or turn.text
         self._record_agent(text_out, turn=tid)
