@@ -7,6 +7,15 @@
     public(root)          给人看的视图（**永不回明文 secret**）
     save(root, name, raw) 校验 + 原子落盘，其它键原样保留
 
+**两条频道要的东西完全不一样，这一版就是这条差别的落地**：
+
+    钉钉  client_id + client_secret  —— **就这两项**
+          Stream 模式是客户端主动连出去，所以不需要回调 Token、不需要 AES Key、
+          不需要公网地址。多一个字段，就多一处「填错了所以连不上」。
+    微信  （一个字段都没有）           —— **扫码**
+          `login: True` 说的就是这件事：它的「配齐」不由字段决定，而由「扫没扫码」
+          决定（token 落在 ``channels/<name>.json``，那是运行时状态，不是配置）。
+
 **边界（与 ``settings.py`` 开头那条同源）**：``config.json`` 在 ``toolbox.RESERVED``
 里，而这里**没有**对应的工具 —— 写频道凭据这条路只属于人（``server.py`` 的路由）。
 理由不是洁癖：造插件的正是小助理自己，给它一个能写 secret 的入口，等于给模型生成的
@@ -25,32 +34,28 @@ from .. import settings
 # 两个渠道的**字段表**。`secret=True` 的项：读出来给人看时永远只有一个「已填写」，
 # 明文只在进程内存里（`load` 的返回值）出现。
 #
-# 两家的凭据**不通用**，所以字段名也不硬凑成一样：钉钉的 AppKey 与企微的 CorpID
-# 不是一个东西，叫成同一个名字只会让人填错。
+# `login=True`：这个频道靠**扫码**建立信任，没有可填的凭据；它的「配齐」由
+# token 文件决定（见 ``channels/__init__.py`` 的 ``ready_for``）。
 CHANNELS: dict[str, dict] = {
     "dingtalk": {
         "label": "钉钉",
-        "doc": "https://open.dingtalk.com/document/orgapp/robot-overview",
+        "doc": "https://open.dingtalk.com/document/orgapp/stream",
         "fields": {
             "client_id": {"label": "Client ID（AppKey）", "secret": False},
             "client_secret": {"label": "Client Secret（AppSecret）", "secret": True},
-            "robot_code": {"label": "机器人编码（robotCode）", "secret": False},
-            "token": {"label": "回调 Token", "secret": True},
-            "aes_key": {"label": "回调加密 AES Key（43 位）", "secret": True},
         },
-        "required": ("client_id", "client_secret", "robot_code", "token", "aes_key"),
+        "required": ("client_id", "client_secret"),
+        "login": False,
+        "room_note": "群里 @ 它才回（钉钉报文的 isInAtList 就是这条判据）。",
     },
-    "wecom": {
-        "label": "微信（企业微信）",
-        "doc": "https://developer.work.weixin.qq.com/document/path/90930",
-        "fields": {
-            "corp_id": {"label": "企业 ID（CorpID）", "secret": False},
-            "agent_id": {"label": "应用 AgentId", "secret": False},
-            "secret": {"label": "应用 Secret", "secret": True},
-            "token": {"label": "回调 Token", "secret": True},
-            "aes_key": {"label": "回调 EncodingAESKey（43 位）", "secret": True},
-        },
-        "required": ("corp_id", "agent_id", "secret", "token", "aes_key"),
+    "wechat": {
+        "label": "微信（个人号）",
+        "doc": "https://ilinkai.weixin.qq.com/",
+        "fields": {},
+        "required": (),
+        "login": True,
+        "room_note": "微信这边平台不给我们「谁 @ 了机器人」这个字段，"
+                     "所以群里的消息收到就回；不想它插话就把它移出那个群。",
     },
 }
 
@@ -73,42 +78,46 @@ def _spec(name: str) -> dict:
 def normalize(name: str, raw) -> dict:
     """把界面交来的一份取值变成能落盘的形状；不合法就抛 :class:`BadChannel`。
 
-    三条口径：
-      * **未知字段直接丢** —— 别让一个手写的 body 往 config.json 里塞任意键；
-      * **空串 = 没填**（删掉这一项），而不是存一个字面空串 —— 否则「已填写」会撒谎；
-      * 布尔项只认 ``True/False``，字符串项去掉首尾空白。
+    **只收字段表里有的键**（外加三个开关）：多传的键一律丢掉，而不是存进去 ——
+    存下来也没人读，却会让人以为「我填了它应该生效」。
     """
     spec = _spec(name)
-    raw = raw if isinstance(raw, dict) else {}
+    if not isinstance(raw, dict):
+        raise BadChannel("这一份不是一组合法取值")
     out: dict = {}
-    for key in spec["fields"]:
+    for key, field in spec["fields"].items():
         if key not in raw:
             continue
-        val = raw.get(key)
-        s = str(val if val is not None else "").strip()
-        if s:
-            out[key] = s
-    # 这几项**只在报文里出现时才写**：保存只改了一个可见字段时，别把「有没有启用」
-    # 顺手重置成 False —— 那会让人改完 secret 发现频道自己关了。
+        value = raw.get(key)
+        if value is None:
+            continue
+        text = str(value).strip()
+        if text == "":
+            continue                       # 空着 = 不改（这一条与 `merge` 同义）
+        if len(text) > 512:
+            raise BadChannel(f"{field['label']}太长了（{len(text)} 字符）")
+        out[key] = text
     for key in ("enabled", "at_only"):
         if key in raw:
             out[key] = bool(raw.get(key))
     if "pid" in raw:
-        out["pid"] = str(raw.get("pid") or "").strip() or DEFAULT_PID
+        pid = str(raw.get("pid") or "").strip()
+        if pid:
+            if not pid.isidentifier() or not pid.islower():
+                raise BadChannel(f"程序名不合法：{pid}（小写字母 / 数字 / 下划线）")
+            out["pid"] = pid
+    if "clear" in raw:
+        out["clear"] = [str(x) for x in (raw.get("clear") or [])]
     return out
 
 
 def merge(old: dict, new: dict) -> dict:
-    """把一次「保存」叠在旧值上：**空着的地方保留旧值**。
-
-    为什么要这条：界面把密文项渲染成 ``••••``，人只改一个可见字段就点保存。
-    如果空值等于清除，那他每改一次外观都会把 secret 抹掉一次 —— 而屏幕上
-    看起来什么都没少。所以「留空 = 不动」；要清空有单独的 ``clear``。
-    """
+    """把一次「保存」叠在旧值上：**空着的地方保留旧值**。"""
     out = dict(old or {})
-    for key, val in (new or {}).items():
-        if key in ("enabled", "at_only") or val != "":
-            out[key] = val
+    for key, value in (new or {}).items():
+        if key == "clear":
+            continue
+        out[key] = value
     return out
 
 
@@ -116,86 +125,115 @@ def clear(name: str, cfg: dict, keys) -> dict:
     """按名字清掉几项（``["client_secret"]`` 或 ``["*"]``）。"""
     spec = _spec(name)
     out = dict(cfg or {})
-    for key in keys:
-        if key == "*":
-            for k in spec["fields"]:
-                out.pop(k, None)
-        else:
-            out.pop(key, None)
+    wanted = list(keys or [])
+    targets = list(spec["fields"]) if wanted == ["*"] else wanted
+    for key in targets:
+        out.pop(key, None)
     return out
 
 
 def load(root: Path) -> dict:
     """全部频道的取值（含明文 secret）。**只给运行时**，不进任何 HTTP 响应。"""
-    cfg = settings.load(root)
-    chans = cfg.get("channels")
-    return dict(chans) if isinstance(chans, dict) else {}
+    cfg = settings.load(Path(root))
+    raw = cfg.get("channels")
+    out: dict = {}
+    if not isinstance(raw, dict):
+        return out
+    for name in NAMES:
+        one = raw.get(name)
+        out[name] = dict(one) if isinstance(one, dict) else {}
+    return out
 
 
 def get(root: Path, name: str) -> dict:
     _spec(name)
-    one = load(root).get(name)
-    return dict(one) if isinstance(one, dict) else {}
+    return load(Path(root)).get(name) or {}
 
 
 def save(root: Path, name: str, raw) -> dict:
     """校验 + 落盘（原子写，其它键原样保留）。返回**脱敏后**的那一份。"""
-    new = normalize(name, raw)
-    allc = load(root)
-    merged = merge(allc.get(name) or {}, new)
-    if raw is not None and isinstance(raw, dict) and raw.get("clear"):
-        keys = raw.get("clear")
-        merged = clear(name, merged, keys if isinstance(keys, list) else [keys])
-    allc[name] = merged
+    spec = _spec(name)
+    incoming = normalize(name, raw)
+    root = Path(root)
     cfg = settings.load(root)
-    cfg["channels"] = allc
-    settings.write(root, cfg)
+    channels = cfg.get("channels")
+    channels = dict(channels) if isinstance(channels, dict) else {}
+    old = channels.get(name)
+    old = dict(old) if isinstance(old, dict) else {}
+    if incoming.get("clear"):
+        old = clear(name, old, incoming.pop("clear"))
+    merged = merge(old, incoming)
+    if spec.get("login") and not old and "enabled" not in incoming:
+        # 扫码类频道第一次保存（其实只是点了一下「启用」）时默认启用：
+        # 人能点进来就已经表达了「我要用它」。
+        merged.setdefault("enabled", True)
+    if "enabled" not in merged:
+        merged["enabled"] = False
+    merged.setdefault("at_only", DEFAULT_AT_ONLY)
+    merged.setdefault("pid", DEFAULT_PID)
+    channels[name] = merged
+    cfg["channels"] = channels
+    _write(root, cfg)
     return public_one(name, merged)
 
 
+def _write(root: Path, cfg: dict) -> None:
+    """原子写 config.json —— **借 settings 那一份**，不在这里再写一个。
+
+    同一个文件有两处原子写，就等于有两处「半份文件」的可能。``settings.write``
+    正是为这件事公开的（见它那句 docstring）。
+    """
+    settings.write(Path(root), cfg)
+
+
 def missing(name: str, one: dict) -> list[str]:
-    """还差哪几项（给人看的中文标签）。空列表 = 配齐了。"""
+    """还差哪几项（给人看的中文标签）。空列表 = 字段齐了。
+
+    **扫码类频道永远返回空**：它差的那一样（token）不在配置里 —— 那是
+    「还没扫码」，状态机单独有一档说它（``state.NEED_LOGIN``），不混进这里。
+    """
     spec = _spec(name)
+    one = one if isinstance(one, dict) else {}
     out = []
     for key in spec["required"]:
-        if not str((one or {}).get(key) or "").strip():
+        if not str(one.get(key) or "").strip():
             out.append(spec["fields"][key]["label"])
     return out
 
 
 def configured(name: str, one: dict) -> bool:
-    """配齐了没有 —— 「能不能开始连」只看这一条。"""
+    """字段配齐了没有 —— 「能不能开始连」只看这一条（扫码类恒为 True）。"""
     return not missing(name, one)
 
 
-def public_one(name: str, one: dict) -> dict:
-    """脱敏视图：密文项只回 ``has_secret``，**永不回明文**。
+def has_login(name: str) -> bool:
+    """这个频道是不是「靠扫码建立信任」的那一类。"""
+    return bool(_spec(name).get("login"))
 
-    非密项（Client ID / CorpID / AgentId）照原样回 —— 人要能看见自己填的是什么，
-    否则改错一个字符也无从发现。
-    """
+
+def public_one(name: str, one: dict) -> dict:
+    """脱敏视图：密文项只回 ``has_secret``，**永不回明文**。"""
     spec = _spec(name)
-    one = one or {}
-    fields: dict = {}
-    has: dict = {}
-    for key, meta in spec["fields"].items():
-        val = str(one.get(key) or "")
-        if meta["secret"]:
+    one = one if isinstance(one, dict) else {}
+    fields = {}
+    has = {}
+    for key, field in spec["fields"].items():
+        value = one.get(key)
+        if field.get("secret"):
+            has[key] = bool(str(value or "").strip())
             fields[key] = ""
-            has[key] = bool(val)
         else:
-            fields[key] = val
-            has[key] = bool(val)
+            fields[key] = str(value or "")
+            has[key] = bool(str(value or "").strip())
     return {
-        "name": name,
         "label": spec["label"],
-        "doc": spec["doc"],
-        # 表单的每一项标题来自这里 —— 前端**不硬编码字段名**：字段表只在这一个
-        # 文件里，界面上再抄一遍，多一个字段就会长出一处对不上的表单。
-        "field_labels": {k: m["label"] for k, m in spec["fields"].items()},
+        "doc": spec.get("doc", ""),
+        "login": bool(spec.get("login")),
+        "room_note": spec.get("room_note", ""),
         "fields": fields,
+        "field_labels": {k: v["label"] for k, v in spec["fields"].items()},
+        "secret_keys": [k for k, v in spec["fields"].items() if v.get("secret")],
         "has": has,
-        "secret_keys": [k for k, m in spec["fields"].items() if m["secret"]],
         "enabled": bool(one.get("enabled")),
         "at_only": bool(one.get("at_only", DEFAULT_AT_ONLY)),
         "pid": str(one.get("pid") or DEFAULT_PID),
@@ -206,5 +244,5 @@ def public_one(name: str, one: dict) -> dict:
 
 def public(root: Path) -> dict:
     """全部频道的脱敏视图 —— ``GET /api/channels`` 回的就是它。"""
-    allc = load(root)
-    return {name: public_one(name, allc.get(name) or {}) for name in NAMES}
+    cfg = load(Path(root))
+    return {name: public_one(name, cfg.get(name) or {}) for name in NAMES}

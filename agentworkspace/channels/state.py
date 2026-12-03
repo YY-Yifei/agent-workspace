@@ -1,20 +1,27 @@
 """一个频道的**状态机** —— 也是「绑好没绑好」的唯一判据。
 
-为什么单独一个纯函数模块：「连上了吗」这个问题有三种很不一样的答案
-（还没配 / 配了没连上 / 连上了），而它们在全仓被四处在用（设置页、日志、健康检查）。
-如果四处各写一遍判断，屏幕上就会出现「页面上写着已连接、日志里在退避」这种
-两个真源的经典病。所以判断只写一遍，任何人问都走这里。
+为什么单独一个纯函数模块：「连上了吗」这个问题有好几种很不一样的答案
+（还没配 / 还没扫码 / 正在扫 / 配了没连上 / 连上了），而它们在全仓被四处在用
+（设置页、日志、健康检查）。如果四处各写一遍判断，屏幕上就会出现「页面上写着已连接、
+日志里在退避」这种两个真源的经典病。所以判断只写一遍，任何人问都走这里。
 
     未配置 unconfigured  字段没填齐 —— 不是错，是还没填
-    已停用 disabled      填了，人关掉了（重启后自己起来）
-    连接中 connecting    正在建立/正在等第一条证据
+    待扫码 need_login    扫码类频道还没绑定（微信专用）
+    连接中 connecting    正在建立 / 正在等第一条证据
     已连接 online        **有证据**：最近一次往返成功，且在保鲜期内
-    退避重连 backoff     上一次失败，等一会儿再试（带重试次数与下次时间）
-    凭据失效 denied      平台明确拒绝（401/40001）—— 再试也没用，要人改
+    重连中 backoff       上一次失败，等一会儿再试（带重试次数与下次时间）
+    凭据失效 denied      平台明确拒绝（400/401/403）—— 再试也没用，要人改
+    二维码过期 expired   扫的那个码失效了（再点一次「扫码」即可）
+    已停用 disabled      填了，人关掉了
     已停止 stopped       进程退出 / 人显式停掉
 
-**「已连接」必须有证据**：``online`` 只在「有过一次成功往返，且距现在 < ``STALE``」
-时成立。这不是保守，是老版本才立的那条口径 —— 没有证据的状态就是错的。
+**「已连接」必须有证据**：
+
+  * 钉钉 —— Stream 握手成功（拿到了 endpoint + ticket 并连上 ws）；
+  * 微信 —— 长轮询「最近 45 秒内有一次成功返回」。
+    这一条比钉钉宽，因为它的轮询本来就是长连接（服务端挂 35 秒才回）。
+
+没有证据就不许写「已连接」—— 那是老版本才立的那条口径，改这个文件时不要动。
 """
 
 from __future__ import annotations
@@ -22,31 +29,35 @@ from __future__ import annotations
 import time
 
 # 一条频道多久没收到平台的东西就不再算「已连接」。
-# 钉钉/企微的推送本来就可能安静很久（半天没人说话），所以这里不叫「心跳超时」，
-# 而是「我上一次证明自己活着是什么时候」—— 由主动探测（``health``）去刷新它。
+# 钉钉的推送本来就可能安静很久（半天没人说话），所以这一条只对**轮询类**
+# 频道（微信）有意义；钉钉那边由 ws 连接本身的存在证明（断了自己会退避）。
 STALE = 300.0
 
 # 档位。**顺序有意义**：界的左边是「没在工作」，右边是「在工作」。
 UNCONFIGURED = "unconfigured"
+NEED_LOGIN = "need_login"
 DISABLED = "disabled"
 STOPPED = "stopped"
 CONNECTING = "connecting"
 ONLINE = "online"
 BACKOFF = "backoff"
 DENIED = "denied"
+EXPIRED = "expired"
 
 LABELS = {
     UNCONFIGURED: "未配置",
+    NEED_LOGIN: "待扫码",
     DISABLED: "已停用",
     STOPPED: "已停止",
     CONNECTING: "连接中",
     ONLINE: "已连接",
     BACKOFF: "重连中",
     DENIED: "凭据失效",
+    EXPIRED: "二维码过期",
 }
 
 # 这些档位是「内核在等」而不是「出了事」—— 界面上不该标红。
-QUIET = (UNCONFIGURED, DISABLED, STOPPED)
+QUIET = (UNCONFIGURED, NEED_LOGIN, DISABLED, STOPPED, EXPIRED)
 
 # 退避：1, 2, 4, 8, 16, 30, 30…（秒）。第一档不给 0：立刻重试会把对方打成限流。
 BACKOFF_STEPS = (1.0, 2.0, 4.0, 8.0, 16.0, 30.0)
@@ -90,16 +101,25 @@ class State:
         self.detail = detail if error else None
         return changed
 
-    def configure(self, ready: bool, enabled: bool) -> bool:
-        """配置变了（人或文件）：据此落到三档之一。
+    def configure(self, ready: bool, enabled: bool, *, need_login: bool = False) -> bool:
+        """配置变了（人或文件）：据此落到该落的档。
 
         **不碰 online**：正在连着的频道不该因为人改了「谁都能发」就被踢下线。
+
+        ``need_login``：这个频道靠扫码建立信任（微信），且**还没扫过** ——
+        它不该显示「未配置」（人根本没有字段可填），而是「待扫码」。
         """
-        if not enabled:
-            return self._to(DISABLED)
+        # **顺序有意义**：`未配置` / `待扫码` 说的是「还差你一步」，`已停用`
+        # 说的是「你把它关了」。两件事同时成立时先说前者 —— 因为前者是人能
+        # 动手的那一件，而后者的前提（配好了）根本不成立。
+        # 第69轮真页面探针抓到过：一个字段都没填的频道显示成「已停用 · 还差 2 项」。
         if not ready:
             return self._to(UNCONFIGURED)
-        if self.phase in (UNCONFIGURED, DISABLED, STOPPED, DENIED):
+        if need_login:
+            return self._to(NEED_LOGIN)
+        if not enabled:
+            return self._to(DISABLED)
+        if self.phase in (UNCONFIGURED, DISABLED, STOPPED, DENIED, NEED_LOGIN, EXPIRED):
             return self._to(CONNECTING)
         return False
 
@@ -112,6 +132,14 @@ class State:
         self.retries = 0
         return self._to(ONLINE)
 
+    def need_login(self, why: str = "") -> bool:
+        """还没绑定（扫码类）。不是错，是「等人扫一下」。"""
+        return self._to(NEED_LOGIN, why)
+
+    def expired(self, why: str = "") -> bool:
+        """二维码过期 / 等扫码超时：再点一次就好，所以它是安静的。"""
+        return self._to(EXPIRED, why)
+
     def fail(self, error: str, detail=None, denied: bool = False) -> bool:
         """一次失败。``denied``=平台明确拒绝凭据（再试没用）。"""
         if denied:
@@ -122,20 +150,21 @@ class State:
     def stop(self) -> bool:
         return self._to(STOPPED)
 
-    def start(self, ready: bool, enabled: bool) -> bool:
+    def start(self, ready: bool, enabled: bool, *, need_login: bool = False) -> bool:
         """进程重新起这个频道之前：把上一轮的痕迹清掉（重试次数归零）。"""
         self.retries = 0
         self.last_ok = 0.0
         self.error = ""
         self.detail = None
         self.phase = STOPPED
-        return self.configure(ready, enabled)
+        return self.configure(ready, enabled, need_login=need_login)
 
     def tick(self, now: float | None = None) -> bool:
         """时间过去了：``online`` 没有新鲜证据就降级成 ``connecting``。
 
         这是「已连接必须有证据」的落地处 —— 不是定时器，是一个每次读状态时
-        都会被问一次的纯函数。
+        都会被问一次的纯函数。**只对轮询类频道有意义**：钉钉的长连接断了自己
+        会走退避，不需要这条兜底（它的 ``last_ok`` 只在握手成功那一刻刷新）。
         """
         if self.phase != ONLINE:
             return False

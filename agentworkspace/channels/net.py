@@ -1,0 +1,126 @@
+"""极小 HTTP 客户端（只用标准库）—— 只为两条频道的协议调用。
+
+为什么不引入 requests / httpx：频道是「把工作台接到聊天软件上」的入口，多一个依赖
+就多一处装不上的可能；而这里要的东西只有三样：
+
+    get_json(url, params)        拿二维码、查扫码状态
+    post_json(url, payload)      换 Stream 接入点、发消息
+    post_json_status(...)        **不抛**非 2xx，把状态码与正文交回去
+
+第三条是钉钉的 `sessionWebhook` 要的：42001 表示「webhook 过期」，那是一个**要处理**
+的返回值，不是异常 —— 抛出来调用方只会记一句「发送失败」，而人想知道的是「它过期了」。
+
+失败一律抛 :class:`HttpError`（带状态码与正文前 300 字）。渠道 API 的错误几乎总藏在
+正文里，光看 400 没法排查。
+"""
+
+from __future__ import annotations
+
+import http.client
+import json
+import urllib.error
+import urllib.request
+from typing import Any, Dict, Optional
+from urllib.parse import urlencode
+
+USER_AGENT = "agentworkspace-channel/1.0"
+
+
+class HttpError(RuntimeError):
+    """HTTP 调用失败：非 2xx，或响应不是 JSON。"""
+
+    def __init__(self, message: str, *, status: int = 0, body: str = "") -> None:
+        super().__init__(message)
+        self.status = status
+        self.body = body
+
+
+def _url(url: str, params: Optional[Dict[str, Any]]) -> str:
+    if not params:
+        return url
+    query = urlencode({k: v for k, v in params.items() if v is not None})
+    return f"{url}{'&' if '?' in url else '?'}{query}"
+
+
+def request_json(url: str, *, method: str = "POST",
+                 payload: Optional[Dict[str, Any]] = None,
+                 params: Optional[Dict[str, Any]] = None,
+                 headers: Optional[Dict[str, str]] = None,
+                 timeout: float = 15.0) -> Any:
+    """发一个请求并把响应解析成 JSON；2xx 之外抛 `HttpError`。"""
+    url = _url(url, params)
+    body: Optional[bytes] = None
+    hdrs: Dict[str, str] = {"Accept": "application/json", "User-Agent": USER_AGENT}
+    if payload is not None:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        hdrs["Content-Type"] = "application/json"
+    if headers:
+        hdrs.update(headers)
+
+    req = urllib.request.Request(url, data=body, headers=hdrs, method=method.upper())
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read()
+            status = getattr(resp, "status", 200)
+    except urllib.error.HTTPError as exc:
+        detail = ""
+        try:
+            detail = exc.read().decode("utf-8", "replace")
+        except Exception:                       # noqa: BLE001
+            pass
+        raise HttpError(f"HTTP {exc.code} {url}: {detail[:300]}",
+                        status=exc.code, body=detail) from exc
+    except urllib.error.URLError as exc:
+        raise HttpError(f"连接 {url} 失败：{exc.reason}") from exc
+    except TimeoutError as exc:
+        raise HttpError(f"{url} 超时（{timeout}s）") from exc
+    except (OSError, http.client.HTTPException) as exc:
+        # 读到一半断连（ConnectionResetError / IncompleteRead / SSLError）不上面那几条
+        # 之列。本模块的承诺是「失败一律抛 HttpError」—— 漏出去的那一个会让整条消息
+        # 连同正文一起被丢掉（调用方只捕 HttpError）。
+        raise HttpError(f"{url} 读取响应失败：{type(exc).__name__}: {exc}") from exc
+
+    text = raw.decode("utf-8", "replace").strip()
+    if not text:
+        return {}
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise HttpError(f"{url} 返回的不是 JSON：{text[:300]}",
+                        status=status, body=text) from exc
+
+
+def get_json(url: str, **kwargs: Any) -> Any:
+    return request_json(url, method="GET", **kwargs)
+
+
+def post_json(url: str, payload: Optional[Dict[str, Any]] = None, **kwargs: Any) -> Any:
+    return request_json(url, method="POST",
+                        payload=payload if payload is not None else {}, **kwargs)
+
+
+def post_json_status(url: str, payload: Optional[Dict[str, Any]] = None,
+                     *, timeout: float = 15.0) -> tuple[int, str]:
+    """POST 一个 JSON，返回 `(状态码, 正文)` —— **非 2xx 不抛**。
+
+    钉钉的 `sessionWebhook` 用状态码表达业务结果（42001 = 过期），所以这条路
+    必须能把「失败」当返回值交回来。连接层失败仍然返回 `(0, 原因)`：调用方
+    判 `status == 200` 就够了，不需要区分「连不上」和「被拒」。
+    """
+    body = json.dumps(payload or {}, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(
+        url, data=body, method="POST",
+        headers={"Content-Type": "application/json", "Accept": "application/json",
+                 "User-Agent": USER_AGENT})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return getattr(resp, "status", 200), resp.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as exc:
+        try:
+            return exc.code, exc.read().decode("utf-8", "replace")
+        except Exception:                       # noqa: BLE001
+            return exc.code, ""
+    except urllib.error.URLError as exc:
+        return 0, str(exc.reason)
+    except TimeoutError:
+        return 0, "timeout"

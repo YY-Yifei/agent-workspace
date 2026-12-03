@@ -428,13 +428,39 @@ def _probe(port: int) -> dict:
                 "['client_secret','secret','token','aes_key'].indexOf(i.dataset.k)>=0;})"
                 ".map(function(i){return i.value;}))")
             box["chAtOnly"] = win.evaluate_js("document.querySelector('#chatonly').checked")
-            box["chCbText"] = win.evaluate_js(
-                "document.querySelector('#chcb').textContent")
+            # 上一版那块「回调地址」必须彻底没了 —— 它还在，就说明回调那套也还在
+            box["chNoCallback"] = win.evaluate_js("!document.querySelector('#chcb')")
+            box["chQrHidden"] = win.evaluate_js("document.querySelector('#chqr').hidden")
+            win.evaluate_js("document.querySelector('#chcancel').click()")
+            # 第二个频道（微信）：**一个输入框都没有**，只有按钮 + 二维码的位置。
+            # 这一条只有真页面能验：源码里「没有字段」和「字段画了但被藏起来」
+            # 长得一模一样。
+            win.evaluate_js(
+                "document.querySelectorAll('#chanlist button[data-open]')[1].click()")
+            box["chWxFields"] = win.evaluate_js(
+                "document.querySelectorAll('#chfields input[data-k]').length")
+            box["chWxBtn"] = win.evaluate_js(
+                "(document.querySelector('#chlogin')||{}).textContent||''")
+            box["chWxQrShown"] = win.evaluate_js(
+                "!document.querySelector('#chqr').hidden")
+            box["chWxState"] = win.evaluate_js(
+                "(document.querySelector('#chstate')||{}).textContent||''")
             win.evaluate_js("document.querySelector('#chcancel').click()")
             box["chClosed"] = win.evaluate_js(
                 "!document.querySelector('#cmask').classList.contains('on')")
             box["maskStillOpen"] = win.evaluate_js(
                 "document.querySelector('#mask').classList.contains('on')")
+            # 二维码那条路由**真打一次**：静态断言只能看「这行代码在不在」，
+            # 看不出来它会不会在运行期崩（比如借了一个只在别的分支里绑定的局部量）。
+            # 没有码时该是 404 + 一句人话，**不是 500**。
+            # **同步** XHR：`evaluate_js` 不会等 Promise（异步 fetch 拿回来的是
+            # 一个 Promise 对象，json 解不出东西 —— 这条门第一版就这么假绿过）。
+            box["qrRoute"] = win.evaluate_js(
+                "(function(){ var x = new XMLHttpRequest();"
+                " x.open('GET', '/api/channels/qr?name=wechat', false);"
+                " x.send();"
+                " return JSON.stringify({status: x.status,"
+                " body: String(x.responseText || '').slice(0, 120)}); })()")
 
 
             # 对话闸门：面板关掉之后再跑（遮罩开着时不该假装点得到东西）
@@ -464,8 +490,10 @@ def _judge(r: dict, box: dict, disk: dict, api: dict) -> list[dict]:
     # 密文项的值（真 DOM 里读回来的）。读不出来就是 None —— 那时不该算过。
     try:
         secvals = json.loads(box.get("chSecretVals") or "[]")
+        qrr = json.loads(box.get("qrRoute") or "{}")
     except ValueError:
         secvals = None
+        qrr = {}
     return [
         {"name": "有页面的程序是两栏，中缝有抓手",
          "ok": bool(r.get("hasPane") and r.get("hasGutter"))},
@@ -571,18 +599,28 @@ def _judge(r: dict, box: dict, disk: dict, api: dict) -> list[dict]:
         {"name": "点「管理」→ 抽屉真的打开（display 不是 none）",
          "ok": box.get("chOpen") is True and box.get("chDisplay") == "grid",
          "detail": f"{box.get('chOpen')} / {box.get('chDisplay')}"},
-        {"name": "抽屉里画出了五个凭据字段",
-         "ok": box.get("chFields") == 5, "detail": str(box.get("chFields"))},
-        {"name": "密文项在真页面里也是空的（三个都在，且全空）",
-         "ok": bool(secvals) and len(secvals) == 3
+        {"name": "钉钉那页只有两个凭据字段（Client ID + Secret，多一个都算多要）",
+         "ok": box.get("chFields") == 2, "detail": str(box.get("chFields"))},
+        {"name": "密文项在真页面里也是空的（只有一个，且是空的）",
+         "ok": bool(secvals) and len(secvals) == 1
                and all(v == "" for v in secvals), "detail": str(secvals)},
         {"name": "「群里 @ 才回」默认就是勾上的（拍板的那一条）",
          "ok": box.get("chAtOnly") is True},
-        {"name": "抽屉里写着回调地址该怎么填（不然人不知道往哪填）",
-         "ok": "回调地址" in str(box.get("chCbText")),
-         "detail": str(box.get("chCbText"))[:120]},
+        {"name": "「回调地址」那块彻底没了（Stream 模式不需要公网地址）",
+         "ok": box.get("chNoCallback") is True},
+        {"name": "钉钉那一页没有二维码（只有微信要扫码）",
+         "ok": box.get("chQrHidden") is True},
+        {"name": "微信那一页一个输入框都没有（绑定靠扫码，不靠填表）",
+         "ok": box.get("chWxFields") == 0, "detail": str(box.get("chWxFields"))},
+        {"name": "微信那一页有「扫码绑定」按钮和二维码的位置（真页面里看得见）",
+         "ok": str(box.get("chWxBtn")).strip() in ("扫码绑定", "重新扫码")
+               and box.get("chWxQrShown") is True,
+         "detail": f"{box.get('chWxBtn')!r} / qr={box.get('chWxQrShown')}"},
         {"name": "取消能关掉抽屉，设置面板还在（回到上一层，不是整页塌掉）",
          "ok": box.get("chClosed") is True and box.get("maskStillOpen") is True},
+        {"name": "二维码那条路由真打一次不崩（没码时 404 + 一句人话，不是 500）",
+         "ok": (lambda q: isinstance(q, dict) and q.get("status") in (200, 404))(qrr),
+         "detail": str(box.get("qrRoute"))[:200]},
 
         # -- 对话闸门（忙时禁发 / 按得动停止）------------------------------
         *[{"name": n, "ok": ok, "detail": d} for n, ok, d in _judge_gate(box.get("gate") or {})],

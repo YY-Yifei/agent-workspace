@@ -408,6 +408,9 @@
   #cmask .chk{display:flex;flex-direction:row;align-items:center;gap:7px;font-size:12px;
     color:var(--dim);cursor:pointer}
   #cmask .chk input{width:14px;height:14px;margin:0;accent-color:var(--accent)}
+  #cmask .chqr{display:flex;flex-direction:column;gap:8px;align-items:flex-start}
+  #cmask .qrwrap{background:#fff;padding:8px;border-radius:8px;line-height:0}
+  #cmask .qrwrap img{display:block;width:200px;height:200px;image-rendering:pixelated}
   #cmask .cb{font-size:11px;color:var(--dim);line-height:1.5;word-break:break-all;
     white-space:pre-wrap}
   /* 插件包：这一块不是「设置」，是「搬进搬出」。所以它和上面两项之间有一道线，
@@ -555,7 +558,13 @@
     <label class="chk" for="chen"><input type="checkbox" id="chen"> 启用（保存后生效）</label>
     <label class="chk" for="chatonly"><input type="checkbox" id="chatonly">
       群里 @ 才回（不 @ 就不说话）</label>
-    <div class="cb" id="chcb"></div>
+    <div class="chqr" id="chqr" hidden>
+      <button type="button" id="chlogin">扫码绑定</button>
+      <div class="qrwrap" id="qrwrap" hidden>
+        <img id="chqrimg" alt="用微信扫码" width="200" height="200">
+      </div>
+      <div class="hint" id="chqrnote"></div>
+    </div>
     <div class="hint" id="chmsg"></div>
     <div class="acts">
       <button type="button" id="chtest">测一下凭据</button>
@@ -2220,7 +2229,8 @@ function paintChannels() {
     const f = (CH.fields || {})[name] || {};
     const cls = PHASE_CLS[st.phase] || '';
     const tail = st.error ? ` · ${st.error}`
-      : (st.configured ? '' : ` · 还差 ${(st.missing || []).length} 项`);
+      : (st.login && !st.bound ? ' · 还没扫码'
+        : (st.configured ? '' : ` · 还差 ${(st.missing || []).length} 项`));
     return `<div class="chrow" data-name="${esc(name)}">
       <i class="dot ${cls}" aria-hidden="true"></i>
       <span class="nm">${esc(f.label || name)}</span>
@@ -2253,10 +2263,22 @@ function openChannel(name) {
       <input data-k="${esc(k)}" spellcheck="false" autocomplete="off"
              placeholder="${esc(ph)}" value="${esc(val)}"></label>`;
   }).join('');
-  const cb = st.callback || {};
-  $('#chcb').textContent = cb.path
-    ? `回调地址（填到平台后台）：${(cb.local || [])[0] || cb.path}\n${cb.note || ''}`
-    : '';
+  /* 扫码类频道（微信）：**没有可填的字段**，只有一个按钮和一张图。
+     「扫码」这件事本身就是全部配置 —— 所以这里不摆假输入框。 */
+  const isLogin = !!f.login;
+  $('#chqr').hidden = !isLogin;
+  if (isLogin) {
+    $('#chlogin').textContent = st.bound ? '重新扫码' : '扫码绑定';
+    $('#qrnote').textContent = st.bound
+      ? '已经绑过了。要换号就重新扫一次。'
+      : '点上面的按钮，用微信扫一扫。码过期了再点一次就行。';
+    /* 二维码是**一张真图**：服务端回 image/png，这里只负责带上时间戳破缓存
+       （同一路径换了内容，浏览器会拿旧的那张，而旧码早就过期了）。 */
+    const img = $('#chqrimg');
+    img.hidden = !st.qr;
+    $('#qrwrap').hidden = !st.qr;
+    if (st.qr) img.src = `/api/channels/qr?name=${encodeURIComponent(name)}&t=${Date.now()}`;
+  }
   $('#chmsg').textContent = '';
   $('#cmask').classList.add('on');
   $('#cmask').setAttribute('aria-hidden', 'false');
@@ -2300,11 +2322,34 @@ async function saveChannel(e) {
   $('#chwhy').textContent = now.configured ? '' : `还差：${(now.missing || []).join('、')}`;
 }
 
+async function loginChannel() {
+  if (!chCur) return;
+  const btn = $('#chlogin');
+  btn.disabled = true;
+  chHint('正在拿二维码…');
+  const r = await fetch('/api/channels/login', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ name: chCur }),
+  }).then((x) => x.json()).catch((err) => ({ status: 'bad', error: String(err) }));
+  btn.disabled = false;
+  if (!r || r.status !== 'ok') { chHint((r && (r.message || r.error)) || '拿不到二维码', 'bad'); return; }
+  /* 图是后台线程拿的（不能在请求里等三分钟）—— 所以这里**等一下就重拉状态**，
+     直到 qr 出现。只轮询这一小段：拿到图就停，之后状态靠事件流推。 */
+  for (let i = 0; i < 20; i += 1) {
+    await new Promise((ok) => setTimeout(ok, 400));
+    await loadChannels();
+    const now = ((CH && CH.channels) || {})[chCur] || {};
+    if (CH && now.qr) { openChannel(chCur); chHint('用微信扫这张码'); return; }
+    if (now.error) { chHint(now.error, 'bad'); return; }
+  }
+  chHint('还没拿到二维码，稍等一会儿再点一次', 'bad');
+}
+
 async function testChannel() {
   if (!chCur) return;
   const btn = $('#chtest');
   btn.disabled = true;
-  chHint('正在问平台：认不认这个凭据…');
+  chHint('正在问平台：认不认这个凭据…（不会真给人发消息）');
   const r = await fetch('/api/channels/test', {
     method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ name: chCur }),
@@ -2595,6 +2640,7 @@ $('#chanlist').addEventListener('click', (e) => {
 });
 $('#chcancel').onclick = closeChannel;
 $('#chtest').onclick = testChannel;
+$('#chlogin').onclick = loginChannel;
 $('#chform').onsubmit = saveChannel;
 $('#cmask').addEventListener('click', (e) => {
   if (e.target.id === 'cmask') closeChannel();
