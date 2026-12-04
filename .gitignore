@@ -15,6 +15,8 @@
 /notes/
 /prompts/
 /sessions/
+# 频道运行时数据：对话 → 会话的映射（谁跟谁聊过），和 sessions/ 同类
+/channels/
 # LLM 服务把用量账本落在 cwd（`llm-usage.json`），和 config.json 一样是运行时状态
 /llm-usage.json
 # 开发/调试缓存与 `> $null` 在 Windows 上留下的字面文件

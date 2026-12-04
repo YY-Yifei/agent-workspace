@@ -39,6 +39,7 @@ from typing import Any, Dict, Optional
 
 from . import base as basemod
 from . import bus as busmod
+from . import commands as commandsmod
 from . import config, router as routermod, state as statemod
 from .dingtalk import DingTalk
 from .wechat import WeChat
@@ -368,6 +369,13 @@ class Manager:
             self.send_back(name, msg,
                            f"现在只认文字消息（这条是 {msg.get('msgtype') or '它看不懂的类型'}）。")
             return
+        # **命令在这里就掉头**：不进队列、不开票、不叫小助理。理由三条见
+        # ``channels/commands.py`` 开头。不认识的 ``/foo`` 会 parse 出 ``None``，
+        # 于是照常走 ``_deliver`` —— 宁可交给模型，也不静默吞掉一句话。
+        cmd = commandsmod.parse(msg.get("text") or "")
+        if cmd is not None:
+            self._run_command(name, msg, cmd)
+            return
         self._deliver(name, msg)
 
     def wait_idle(self, timeout: float = 5.0) -> bool:
@@ -380,15 +388,75 @@ class Manager:
                 return False
             time.sleep(0.02)
 
-    def _deliver(self, name: str, msg: dict) -> dict:
-        """把这一句交给小助理：一对话一会话，开票，投递。"""
+    def _identity(self, name: str, msg: dict) -> dict:
+        """这条消息属于哪个程序 / 哪个对话 / 那个对话该叫什么。
+
+        **``_deliver`` 与 ``_command`` 共用这一处**：两边各算一遍 pid / key / title，
+        迟早会有一边改、另一边忘（第69轮 `state.configure` 的判序就是这么漂的）。
+        """
         one = config.get(self.root, name)
         pid = str(one.get("pid") or config.DEFAULT_PID)
         key = routermod.peer_key(name, msg.get("kind") or "user", msg.get("peer_id") or "")
-        if not key:
-            return {"status": "bad", "message": "这条消息里没有会话 id"}
         title = routermod.title_for(config.CHANNELS[name]["label"],
                                     msg.get("display") or "", msg.get("kind") or "user")
+        return {"pid": pid, "key": key, "title": title}
+
+    def _run_command(self, name: str, msg: dict, cmd: dict) -> dict:
+        """一条命令：**就地做掉，再把结果发回那个会话**。
+
+        **不投递** —— 命令不走 ``_deliver``，一分钟也不进小助理。见 ``commands.py``。
+        """
+        who = self._identity(name, msg)
+        if not who["key"]:
+            self.send_back(name, msg, "这条消息里没有会话 id，做不了。")
+            return {"status": "bad", "message": "没有会话 id"}
+        if cmd.get("name") == commandsmod.HELP:
+            self.send_back(name, msg, commandsmod.help_text())
+            return {"status": "ok", "message": "已回命令清单"}
+        return self._new_session(name, msg, who, str(cmd.get("arg") or ""))
+
+    def _new_session(self, name: str, msg: dict, who: dict, arg: str) -> dict:
+        """``/new``：这个对话换一个新会话。**只有真开了才改映射**。
+
+        忙时**不排队**：换话题是一个开关，等它三分钟 ≠ 得到它。而且这一句必须
+        当场说清「没换成功」—— 否则人会以为已经在聊新话题，接着把新事说给旧历史。
+        （这与「连发两句提问要排队」不同：那两句都要答案，这是一个动作。）
+        """
+        title = commandsmod.new_title(who["title"], arg)
+        r = self.hub.new_session(who["pid"], title)
+        st = str(r.get("status") or "")
+        if st != "ok":
+            why = str(r.get("message") or "").strip()
+            if st == "busy":
+                self.send_back(name, msg,
+                               f"小助理还在答上一条（{why or '这一轮还没跑完'}），"
+                               f"等它答完再发 /new。")
+            elif st == "missing":
+                self.send_back(name, msg, f"开不了新会话：{why or '这个程序还没连上'}")
+            else:
+                self.send_back(name, msg, f"没能开新会话：{why or st or '不知道原因'}")
+            self.log.warning("/new 没成：%s（%s）", who["key"], why or st)
+            return {"status": "bad", "message": why or st}
+        sid = str(r.get("sid") or "")
+        if not sid:
+            self.send_back(name, msg, "没能开新会话：平台没回会话号。")
+            return {"status": "bad", "message": "没有 sid"}
+        real = str(r.get("title") or "") or title
+        # 只有真开了才绑：绑在一个不存在的 sid 上，下一句就会「切不过去 → 又开一个」，
+        # 会话列表里会长出两倍的垃圾（第67轮 sid_for 那条判据同一件事）。
+        self.router.bind(who["key"], sid, real)
+        self.log.info("IM 换会话：%s → %s（%s）", who["key"], sid, real)
+        self.send_back(name, msg,
+                       f"好，换到新会话「{real}」了。"
+                       f"刚才那个还在工作台上，随时能切回去。")
+        return {"status": "ok", "sid": sid, "title": real}
+
+    def _deliver(self, name: str, msg: dict) -> dict:
+        """把这一句交给小助理：一对话一会话，开票，投递。"""
+        who = self._identity(name, msg)
+        if not who["key"]:
+            return {"status": "bad", "message": "这条消息里没有会话 id"}
+        pid, key, title = who["pid"], who["key"], who["title"]
         got = self.router.sid_for(self.hub, pid, key, title)
         if got.get("status") != "ok":
             why = got.get("message") or "拿不到会话"

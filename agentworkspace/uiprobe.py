@@ -415,6 +415,13 @@ def _probe(port: int) -> dict:
                 "(document.querySelector('#chanlist .chrow .st')||{}).textContent||''")
             box["chanOpened"] = win.evaluate_js(
                 "!!document.querySelector('#chanlist button[data-open]')")
+            # 第71轮：设置页要写清「在 IM 里发 /new 换话题」。这条只有真页面能验 ——
+            # 源码里写着、但被一条 display:none 的父节点罩住，静态断言看不出来。
+            box["chanHint"] = win.evaluate_js(
+                "(document.querySelector('#chanhint')||{}).textContent||''")
+            box["chanHintShown"] = win.evaluate_js(
+                "(function(){var e=document.querySelector('#chanhint');"
+                "return !!(e&&e.offsetParent!==null);})()")
             win.evaluate_js("document.querySelector('#chanlist button[data-open]').click()")
             box["chOpen"] = win.evaluate_js(
                 "document.querySelector('#cmask').classList.contains('on')")
@@ -596,6 +603,11 @@ def _judge(r: dict, box: dict, disk: dict, api: dict) -> list[dict]:
          "detail": str(box.get("chanState"))},
         {"name": "有「管理」可按（不是一行死字）",
          "ok": box.get("chanOpened") is True},
+        {"name": "设置页写着怎么换话题（/new + /help），且真在页面上看得见",
+         "ok": "/new" in str(box.get("chanHint"))
+               and "/help" in str(box.get("chanHint"))
+               and box.get("chanHintShown") is True,
+         "detail": str(box.get("chanHint"))[:120]},
         {"name": "点「管理」→ 抽屉真的打开（display 不是 none）",
          "ok": box.get("chOpen") is True and box.get("chDisplay") == "grid",
          "detail": f"{box.get('chOpen')} / {box.get('chDisplay')}"},

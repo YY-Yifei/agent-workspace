@@ -1601,6 +1601,133 @@ def _run() -> int:
                                         / "channels" / "net.py").read_text(encoding="utf-8"),
           "")
 
+    print("[14e] IM 命令：/new 在钉钉 / 微信里换一个新会话 —— 频道层做掉，一个字都不进小助理")
+
+    # 三条判据（写在这里，因为这是最容易被"顺手交给模型"改坏的地方）：
+    #   1. 命令在 ``_work`` 里掉头：不排队、不开票、不开一轮。交给模型的话，
+    #      「/new」就成了新会话历史里的第一句话，而它还在解释这三个字什么意思；
+    #   2. **只拦认识的**：``/foo`` 照常交给小助理 —— 静默吞掉一句话比做错更糟；
+    #   3. 忙时**不排队、不改映射**：换话题是开关，等它三分钟 ≠ 得到它。
+    from .channels import commands as _cmdc
+
+    _cmd_ok = ["/new", "/NEW", "/new ", "  /new", "／new", "／NEW", "/new 项目A",
+               "/new@小助理", "/new@小助理 项目A"]
+    check("认识的形状都认（大小写 / 全角斜杠 / @机器人 / 前后空白）",
+          all(_cmdc.parse(x) is not None for x in _cmd_ok),
+          str([x for x in _cmd_ok if _cmdc.parse(x) is None]))
+    check("/new 后面那截是**标题线索**，不是正文",
+          _cmdc.parse("/new 项目A")["arg"] == "项目A"
+          and _cmdc.parse("/new@小助理 项目A")["arg"] == "项目A", "")
+    check("不认识的命令与普通说话一律返回 None（交回给小助理，不吞话）",
+          all(_cmdc.parse(x) is None for x in
+              ("/foo", "new", "/", "", "你好", "/news", "/newer x")), "")
+    check("/help 也认（打错的人要能自己纠回来）",
+          (_cmdc.parse("/help") or {}).get("name") == "help", "")
+    _cmd_t = _cmdc.new_title("钉钉 · 张三", "y" * 100)
+    check("新会话标题：有参数就带上，太长截断到 24 字（标题不该被一整段话撑满列表）",
+          _cmdc.new_title("钉钉 · 张三", "") == "钉钉 · 张三"
+          and _cmdc.new_title("钉钉 · 张三", "项目A") == "钉钉 · 张三 · 项目A"
+          and _cmd_t.endswith("…")
+          and len(_cmd_t) == len("钉钉 · 张三 · ") + 24 + 1, _cmd_t)
+
+    class _ChOut:
+        """假频道：只把「要发出去的话」记下来。"""
+
+        name = "wechat"
+
+        def __init__(self):
+            self.out = []
+
+        def send_text(self, msg, text):
+            self.out.append(str(text))
+            return True, {"http": 200}
+
+        def stop(self):
+            return None
+
+    class _ChHubCmd(_ChHub):
+        """在 _ChHub 上多记一份「开了哪个会话」，并能按需说「忙」。"""
+
+        def __init__(self):
+            super().__init__()
+            self.made = []
+            self.busy = False
+
+        def new_session(self, pid, title=""):
+            if self.busy:
+                return {"status": "busy", "message": "这一轮还在跑：等它停下来再开新会话"}
+            self.made.append((pid, title))
+            return super().new_session(pid, title)
+
+    _cmd_root = Path(_ch_mkdtemp(prefix="aw-cmd-"))
+    try:
+        _ccfg.save(_cmd_root, "wechat", {"enabled": True})
+        _cmd_hub = _ChHubCmd()
+        _cmd_mgr = _ChManager(_ChRt(), _cmd_hub, _cmd_root)
+        _cmd_ch = _ChOut()
+        _cmd_mgr.chans["wechat"] = _cmd_ch
+        _cmd_msg = {"text": "/new", "kind": "user", "peer_id": "u1", "display": "张三",
+                    "user_id": "u1", "msg_id": "n1", "reply_token": "ct"}
+
+        _cmd_mgr._work("wechat", _cmd_msg)
+        check("/new 真开了一个新会话，并且这个对话**改指向**它",
+              _cmd_hub.made == [("assistant", "微信（个人号） · 张三")]
+              and (_cmd_mgr.router.lookup("wechat:user:u1") or {}).get("sid") == "s1",
+              f"{_cmd_hub.made} / {_cmd_mgr.router.lookup('wechat:user:u1')}")
+        check("/new 一个字都没投给小助理（不开一轮、不进历史、不开票）",
+              _cmd_hub.sent == [] and _cmd_mgr.bus.pending() == [],
+              f"sent={_cmd_hub.sent} 票={_cmd_mgr.bus.pending()}")
+        check("人当场收到「换了」这句（不是静默成功）",
+              bool(_cmd_ch.out) and "新会话" in _cmd_ch.out[0], str(_cmd_ch.out)[:200])
+
+        _cmd_mgr._work("wechat", {**_cmd_msg, "msg_id": "n2", "text": "/new 项目A"})
+        check("/new 带标题 → 标题带上那一段，映射指到新的那个（旧会话还留在盘上）",
+              _cmd_hub.made[-1][1] == "微信（个人号） · 张三 · 项目A"
+              and (_cmd_mgr.router.lookup("wechat:user:u1") or {}).get("sid") == "s2",
+              str(_cmd_hub.made))
+
+        _cmd_ch.out.clear()
+        _cmd_mgr._work("wechat", {**_cmd_msg, "msg_id": "n3", "text": "/help"})
+        check("/help 回命令清单，不碰会话也不叫小助理",
+              len(_cmd_hub.made) == 2 and _cmd_hub.sent == []
+              and "/new" in _cmd_ch.out[0], str(_cmd_ch.out)[:200])
+
+        _cmd_mgr._work("wechat", {**_cmd_msg, "msg_id": "n4", "text": "/foo"})
+        check("不认识的 /foo 照常交给小助理（宁可交给模型，也不静默吞掉一句话）",
+              _cmd_hub.sent == [("assistant", "/foo")], str(_cmd_hub.sent))
+
+        _cmd_hub.busy = True
+        _cmd_ch.out.clear()
+        _cmd_before = (_cmd_mgr.router.lookup("wechat:user:u1") or {}).get("sid")
+        _cmd_mgr._work("wechat", {**_cmd_msg, "msg_id": "n5", "text": "/new"})
+        check("忙时如实说「还在答上一条」，并且**映射不动**（不能绑到没开出来的会话上）",
+              (_cmd_mgr.router.lookup("wechat:user:u1") or {}).get("sid") == _cmd_before
+              and "还在答上一条" in _cmd_ch.out[0], str(_cmd_ch.out)[:200])
+        _cmd_hub.busy = False
+
+        _cmd_mgr._work("wechat", {**_cmd_msg, "msg_id": "n6", "kind": "room",
+                                  "peer_id": "g1", "display": "产品群", "text": "/new"})
+        check("群里 /new 换的是**这个群**的会话，不动单聊那一条",
+              (_cmd_mgr.router.lookup("wechat:room:g1") or {}).get("sid") == "s3"
+              and (_cmd_mgr.router.lookup("wechat:user:u1") or {}).get("sid") == "s2",
+              str(_cmd_hub.made))
+        _cmd_mgr.stop()
+    finally:
+        _ch_rmtree(_cmd_root, ignore_errors=True)
+
+    _chsrc4 = (Path(__file__).resolve().parent / "channels" / "__init__.py").read_text(
+        encoding="utf-8")
+    _cmd_wk = _chsrc4.split("def _work", 1)[-1].split("def wait_idle", 1)[0]
+    check("命令在 _work 里掉头、排在 _deliver **之前**（漏了这句，/new 就会进模型）",
+          "commandsmod.parse" in _cmd_wk and "_deliver(name, msg)" in _cmd_wk
+          and _cmd_wk.index("commandsmod.parse") < _cmd_wk.index("_deliver(name, msg)"),
+          _cmd_wk[:200])
+    check("命令只认那一张表（多一张，就有一处会漂）",
+          _cmdc.KNOWN == ("new", "help"), str(_cmdc.KNOWN))
+    check("设置页上写着怎么换话题（人不必翻文档才知道有 /new）",
+          'id="chanhint"' in html
+          and "/new" in html.split('id="chanhint"', 1)[-1][:200], "")
+
     print("[14c] 模型层错误**原样透传** —— 不挑字段、不拼接、不改写")
     # 判据：错误从产生它的那一层到屏幕，只允许一件事 —— 序列化成文本。
     # 以前 errText 写 `e.message || e.code`：data.reason / retryable / detail 全丢，
