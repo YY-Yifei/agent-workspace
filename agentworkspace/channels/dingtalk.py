@@ -329,7 +329,10 @@ class DingTalk(Channel):
             info = {"http": status, "body": raw[:500]}
             if status in (200, 201, 204):
                 continue
-            if status in (42001, 400):
+            # sessionWebhook 过期：钉钉回 HTTP 400 / 410，正文里通常带 errcode 310000。
+            # （旧版这里还判了 42001 —— 那是**微信**的 errcode，钉钉不会回它；留着
+            # 会让后来人以为「过期」是这么认的。判据要能被真凭据验，猜的不算。）
+            if status in (400, 410) or "310000" in raw:
                 return False, {**info, "error": "sessionWebhook 已过期"}
             return False, info
         return True, info

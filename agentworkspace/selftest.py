@@ -1564,6 +1564,57 @@ def _run() -> int:
     finally:
         _ch_rmtree(_ch_root, ignore_errors=True)
 
+    # ---- 8b) 二维码那条路**有图时**也要真打一次
+    # 上一轮只验了「没码时 404 不是 500」—— 那只走通了 JSON 分支。真页面拿到的
+    # 是一张 PNG（`image/png` + `no-store` + 字节原样），这三样一条都没被真打通过。
+    # 假 png 就够：这里要的是**路由**，不是二维码编码（那由 FIPS/矩阵门管）。
+    from .server import App as _ChApp, Handler as _ChHandler
+
+    class _ChQrMgr:
+        """只有 `qr_png` 的假总管 —— 路由只认这一个方法。"""
+
+        def __init__(self, png: bytes) -> None:
+            self._png = png
+
+        def qr_png(self, name: str) -> bytes:
+            return self._png if name == "wechat" else b""
+
+    _ch_png = b"\x89PNG\r\n\x1a\n" + bytes(range(64))
+    _ch_prev_mgr = _ChApp.channels
+    _ch_prev_parts = (_ChApp.runtime, _ChApp.hub, _ChApp.web)
+    _ch_httpd = None
+    try:
+        # **不走 `serve()`**：它会顺带装一个真的 `channels.Manager(runtime, hub, hub.root)`，
+        # 而这里的 rt 是假对象（没有 root）—— 这条门第一次跑就炸在 AttributeError 上。
+        # 二维码路由要的只有 `Handler` + `App.channels` + `App.web`，手工装这三样就够。
+        _ChApp.runtime, _ChApp.hub = _ChRt(), _ChHub()
+        _ChApp.web = Path(__file__).parent / "web"
+        _ChApp.channels = _ChQrMgr(_ch_png)
+        _ch_httpd = ThreadingHTTPServer(("127.0.0.1", 0), _ChHandler)
+        _ch_httpd.daemon_threads = True
+        threading.Thread(target=_ch_httpd.serve_forever, daemon=True).start()
+        _ch_base = f"http://127.0.0.1:{_ch_httpd.server_address[1]}"
+        _c_qr, _b_qr, _h_qr = get(_ch_base, "/api/channels/qr?name=wechat")
+        check("有码时 GET /api/channels/qr → 200 + image/png（真页面那张图走的就是这条路）",
+              _c_qr == 200 and "image/png" in (_h_qr.get("content-type") or ""),
+              f"{_c_qr} {_h_qr.get('content-type')!r}")
+        check("二维码的字节原样上线路（没被当成文本转码）",
+              _b_qr == _ch_png, f"{len(_b_qr)} vs {len(_ch_png)}")
+        check("二维码带 no-store（扫过之后浏览器不该留住旧码）",
+              "no-store" in (_h_qr.get("cache-control") or ""),
+              str(_h_qr.get("cache-control")))
+        _c_bad, _b_bad, _ = get(_ch_base, "/api/channels/qr?name=nope")
+        check("不认识的频道名 → 404（不是 500，也不是一张别人的图）",
+              _c_bad == 404, str(_c_bad))
+        _c_dt, _b_dt, _ = get(_ch_base, "/api/channels/qr?name=dingtalk")
+        check("钉钉没有二维码 → 404（它填凭据，不扫码）", _c_dt == 404, str(_c_dt))
+    finally:
+        _ChApp.channels = _ch_prev_mgr
+        (_ChApp.runtime, _ChApp.hub, _ChApp.web) = _ch_prev_parts
+        if _ch_httpd is not None:
+            _ch_httpd.shutdown()
+            _ch_httpd.server_close()
+
     # ---- 9) 静态：几条「不许长回去」的边界
     from .kernel import SERVICES as _ChSERVICES
     check("SERVICES 里没有 channel 这一项（频道是内核服务，不是插件能力）",

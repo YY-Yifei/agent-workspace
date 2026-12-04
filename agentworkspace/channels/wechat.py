@@ -221,12 +221,23 @@ class WeChat(Channel):
         self._state = loaded if isinstance(loaded, dict) else {}
 
     def _save_state(self) -> None:
+        """原子写：同目录 .tmp 写好再 replace。
+
+        这个文件**每条消息都更新**（游标），而且 ``_load_state`` 对坏档的处置是
+        「当没登录过」—— 半截 JSON 的代价是一次重扫码。``replace`` 是同卷原子替换
+        （Windows 上走 ``os.replace``，能覆盖已存在的目标），所以宁可多一次写。
+
+        与 ``channels/config.py`` 的 ``_write`` 同一条判据：**落盘要么是旧值，
+        要么是新值，不能是半截。**
+        """
         with self._state_lock:
+            path = self.state_path
+            tmp = path.with_name(path.name + ".tmp")
             try:
-                self.state_path.parent.mkdir(parents=True, exist_ok=True)
-                self.state_path.write_text(
-                    json.dumps(self._state, ensure_ascii=False, indent=2) + "\n",
-                    encoding="utf-8")
+                path.parent.mkdir(parents=True, exist_ok=True)
+                tmp.write_text(json.dumps(self._state, ensure_ascii=False, indent=2) + "\n",
+                               encoding="utf-8")
+                tmp.replace(path)
             except Exception as exc:            # noqa: BLE001
                 self.log.warning("token 文件写入失败：%s", exc)
 
