@@ -40,7 +40,7 @@ from typing import Any, Dict, Optional
 from . import base as basemod
 from . import bus as busmod
 from . import commands as commandsmod
-from . import config, router as routermod, state as statemod
+from . import config, outbox as outboxmod, router as routermod, state as statemod
 from .dingtalk import DingTalk
 from .wechat import WeChat
 
@@ -291,6 +291,7 @@ class Manager:
             one = config.get(self.root, name)
             opts = dict(one)
             opts["_state_dir"] = str(self._state_dir())
+            opts["_data_dir"] = str(self.root)
             ch = WeChat(name, opts,
                         on_message=lambda msg, n=name: self._on_message(n, msg),
                         on_state=lambda kind, error="", detail=None, n=name:
@@ -464,7 +465,7 @@ class Manager:
             return {"status": "bad", "message": why}
         ticket = self.bus.open(pid, key)
         ticket.extra = {"msg": msg, "channel": name}
-        res = self._send_with_retry(pid, msg["text"])
+        res = self._send_with_retry(pid, msg["text"], msg.get("images"))
         if res.get("status") != "ok":
             why = res.get("message") or "送不进去"
             self.bus.cancel(ticket, why)
@@ -479,7 +480,8 @@ class Manager:
                 "created": bool(got.get("created")),
                 "message": "已交给小助理，回答会发回这个会话"}
 
-    def _send_with_retry(self, pid: str, text: str) -> dict:
+    def _send_with_retry(self, pid: str, text: str,
+                         images: Optional[list] = None) -> dict:
         """投递；「上一轮还没结束」就**等一等再送**，而不是立刻回一句拒绝。
 
         判据：人在 IM 里连发两句是常态，而小助理一轮可能跑几十秒。原来的行为是
@@ -487,7 +489,7 @@ class Manager:
         等有上限（``BUSY_WAIT``），等不到才如实说；而且这里已经不在频道读线程上，
         所以等得起。
         """
-        res = self.hub.send_turn(pid, text)
+        res = self.hub.send_turn(pid, text, images=images or None)
         waited = 0.0
         while str(res.get("status") or "") == "busy" and waited < BUSY_WAIT:
             step = min(BUSY_STEP, BUSY_WAIT - waited)
@@ -495,7 +497,7 @@ class Manager:
             if idle is None or not idle(pid, step):
                 time.sleep(step)
             waited += step
-            res = self.hub.send_turn(pid, text)
+            res = self.hub.send_turn(pid, text, images=images or None)
         return res
 
     # ---------------------------------------------------------------- 对账
@@ -519,11 +521,52 @@ class Manager:
                                    f"这一句没等到结果（{dead.error}）。要不要再问一次？")
 
     def _reply(self, ticket, data: dict) -> None:
+        """结算一张票：先发文字，再发它点名的文件。
+
+        **顺序是刻意的**：正文在前、附件在后。一条只有图的答复没有上下文，
+        而「这是什么」通常就写在正文里；反过来的话，人先看到一张图、再看到解释，
+        得自己把两者接上。
+        """
         msg = (ticket.extra or {}).get("msg") or {}
         channel = (ticket.extra or {}).get("channel") or ""
         if not msg:
             return
-        self.send_back(channel, msg, compose(data))
+        text, refs = outboxmod.parse(compose(data))
+        items, notes = outboxmod.plan(refs, [self._files_root()], self._files_root())
+        body = "\n".join(x for x in [text.strip(), *notes] if x).strip()
+        if body:
+            self.send_back(channel, msg, body)
+        for item in items:
+            self.send_media(channel, msg, item)
+
+    def _files_root(self) -> Path:
+        """小助理能往外发的文件根目录 = 它自己的工作区（``<root>/workspace``）。
+
+        判据是**谁能写谁就能发**：它的 shell 与写文件的工具都在这个目录里跑，
+        于是「正文里点名的那个文件」也只该在这个目录之内。放开到整台机器等于
+        让一句话就能把 ``~/.ssh`` 发出去。
+        """
+        return Path(self.root) / "workspace"
+
+    def send_media(self, name: str, msg: dict, item: dict) -> dict:
+        """把一个附件发回那个会话。**失败不静默**：进日志 + 发一条状态事件。"""
+        ch = self.chans.get(name)
+        if ch is None:
+            return {"ok": False, "message": f"这个频道没在跑：{name}"}
+        try:
+            ok, info = ch.send_media(msg, item)
+        except Exception as exc:               # noqa: BLE001 - 不许冒到对账线程外
+            ok, info = False, {"error": f"{type(exc).__name__}: {exc}"}
+        if not ok:
+            self.log.warning("附件没发出去（%s：%s）：%s", name, item.get("name"), info)
+        try:
+            self.rt.publish("channel.sent", source="system",
+                            data={"channel": name, "ok": bool(ok),
+                                  "media": str(item.get("name") or ""),
+                                  "detail": info})
+        except Exception:                      # noqa: BLE001
+            pass
+        return {"ok": bool(ok), "detail": info}
 
     def send_back(self, name: str, msg: dict, text: str) -> dict:
         """把一句话发回那个会话。**失败就把平台原话写进日志**，不吞。"""

@@ -1779,6 +1779,325 @@ def _run() -> int:
           'id="chanhint"' in html
           and "/new" in html.split('id="chanhint"', 1)[-1][:200], "")
 
+    print("[14f] 媒体：图与文件双向 —— 收到的进模型、说了要发的发到对方手里（钉钉只发文字，如实说）")
+
+    # 四条判据（写在这里，因为这四处最容易被「顺手简化」改坏）：
+    #   1. **加密只认向量**：AES 自己实现，错一位在本地看起来完全正常（长度对、不抛
+    #      异常），只有对面解不开 —— 所以靠 NIST 向量，不靠眼；
+    #   2. **类型按 magic bytes 认**：一个改名的 PDF 塞进视觉模型，那一轮会整轮失败，
+    #      而用户看到的是「小助理不理我」；
+    #   3. **出站附件只认工作区里的本地文件**：一句话不能让进程把 ~/.ssh 发到聊天软件；
+    #   4. **发不出去必须说出来**：静默少一张图与丢消息是同一种感受。
+    import base64 as _mb64
+    import struct as _mstruct
+    import zlib as _mzlib
+
+    from .channels import aes as _maes
+    from .channels import assets as _mas
+    from .channels import dingtalk as _mdt2
+    from .channels import outbox as _mob
+    from .channels import wechat as _mwc2
+
+    def _png(w: int = 2, h: int = 2) -> bytes:
+        """一张**头部完整**的假 PNG（魔数 + IHDR）—— 够 sniff 与读尺寸，不必能显示。"""
+        ihdr = _mstruct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+        body = _mstruct.pack(">I", 13) + b"IHDR" + ihdr
+        crc = _mzlib.crc32(b"IHDR" + ihdr) & 0xFFFFFFFF
+        return b"\x89PNG\r\n\x1a\n" + body + _mstruct.pack(">I", crc) + b"\x00" * 8
+
+    _m_png = _png()
+
+    # ---- 1) AES：靠 NIST 向量
+    _m_key = bytes.fromhex("000102030405060708090a0b0c0d0e0f")
+    _m_pt = bytes.fromhex("00112233445566778899aabbccddeeff")
+    _m_ct = _maes.encrypt(_m_pt, _m_key)
+    check("AES-128 首块对上 FIPS-197 附录 C.1（错一位本地看不出来，只有对面解不开）",
+          _m_ct[:16].hex() == "69c4e0d86a7b0430d8cdb78070b4c55a", _m_ct[:16].hex())
+    check("加解密往返（含 PKCS#7 补位）—— 长度不是 16 的整数倍的也能回来",
+          _maes.decrypt(_maes.encrypt(b"hello" * 7, _m_key), _m_key) == b"hello" * 7, "")
+
+    # ---- 2) 微信入站：挑媒体 + 认密钥
+    _m_items = [
+        {"type": 2, "image_item": {"media": {"encrypt_query_param": "ENC"}, "aeskey": "0f" * 16}},
+        {"type": 4, "file_item": {"media": {"encrypt_query_param": "F"}, "file_name": "报表.xlsx"}},
+        {"type": 1, "text_item": {"text": "看图"}},
+    ]
+    _m_specs = _mwc2.extract_media(_m_items)
+    check("微信入站：图与文件都挑出来，文本项不算媒体",
+          [s["kind"] for s in _m_specs] == ["image", "file"]
+          and _m_specs[1]["name"] == "报表.xlsx", str(_m_specs))
+    check("微信入站：判别符写错也认图（字段才是真要用的东西，判别符是对方的一句话）",
+          _mwc2.extract_media([{"type": 9, "image_item": {"media": {}}}])[0]["kind"] == "image", "")
+    _m_hex = "00112233445566778899aabbccddeeff"
+    _m_raw = bytes.fromhex(_m_hex)
+    check("三种密钥编码都认（hex / base64(原始 16 字节) / base64(32 字符 hex)）",
+          _mwc2.decrypt_key({"aeskey_hex": _m_hex}) == _m_raw
+          and _mwc2.decrypt_key({"aes_key": _mb64.b64encode(_m_raw).decode()}) == _m_raw
+          and _mwc2.decrypt_key({"aes_key": _mb64.b64encode(_m_hex.encode()).decode()}) == _m_raw, "")
+    check("认不出的密钥回空（宁可按「没加密」拒，也不拿错钥匙解出一团垃圾）",
+          _mwc2.decrypt_key({"aes_key": _mb64.b64encode(b"not-a-key!").decode()}) == b""
+          and _mwc2.decrypt_key({}) == b"", "")
+
+    # ---- 3) 微信出站：item 形状
+    _m_up = {"encrypt_query_param": "P", "aes_key": "K", "size": 99}
+    _m_wi = _mwc2.send_media_payload("image", _m_up)
+    _m_wf = _mwc2.send_media_payload("file", _m_up, "报表.xlsx")
+    check("发图 = type 2 + image_item，发文件 = type 4 + file_item（发错类型对面看到的是打不开的文件）",
+          _m_wi["type"] == 2 and _m_wi["image_item"]["mid_size"] == 99
+          and _m_wf["type"] == 4 and _m_wf["file_item"]["file_name"] == "报表.xlsx"
+          and _m_wf["file_item"]["len"] == "99", str(_m_wf))
+
+    # ---- 4) 微信真发一次：假 HTTP，真加密、真 item
+    class _MHttp:
+        """假的 iLink / CDN：记下我们发了什么，回一个平台形状的响应。"""
+
+        def __init__(self) -> None:
+            self.registered = {}
+            self.uploaded = b""
+            self.messages = []
+
+    _m_http = _MHttp()
+
+    def _m_fake_post_json(url, payload=None, **kw):
+        payload = payload or {}
+        if url.endswith("/getuploadurl"):
+            _m_http.registered = payload
+            return {"ret": 0, "upload_full_url": "https://cdn.example/upload?x=1"}
+        _m_http.messages.append(payload)
+        return {"ret": 0}
+
+    def _m_fake_post_bytes(url, data, **kw):
+        _m_http.uploaded = data
+        return 200, {"x-encrypted-param": "ENCP"}, b""
+
+    _m_root = Path(_ch_mkdtemp(prefix="aw-media-"))
+    _m_prev = (_mwc2.post_json, _mwc2.post_bytes)
+    _m_wch = _mwc2.WeChat("wechat", {"_data_dir": str(_m_root)})
+    try:
+        _mwc2.post_json, _mwc2.post_bytes = _m_fake_post_json, _m_fake_post_bytes
+        _m_ok, _m_info = _m_wch.send_media(
+            {"user_id": "u1", "reply_token": "ct"}, {"name": "图.png", "data": _m_png})
+    finally:
+        _mwc2.post_json, _mwc2.post_bytes = _m_prev
+    _m_msg = (_m_http.messages or [{}])[0]
+    _m_item = ((_m_msg.get("msg") or {}).get("item_list") or [{}])[0]
+    _m_media = _m_item.get("image_item", {}).get("media", {})
+    check("发图：真走一遍 getuploadurl → 加密上传 → 发一条 image_item",
+          _m_ok is True and _m_item.get("type") == 2
+          and (_m_msg.get("msg") or {}).get("context_token") == "ct", str(_m_info)[:200])
+    check("上传的字节真是**加密过的**：用登记的那个 hex 密钥能解回原图（三种编码少写对一个这里就红）",
+          _m_http.uploaded != _m_png
+          and _maes.decrypt(_m_http.uploaded, bytes.fromhex(_m_http.registered["aeskey"])) == _m_png,
+          f"{len(_m_http.uploaded)}")
+    check("消息里的 aes_key 是 base64(hex)（发给对面的是这一种，加密用的是另外两种）",
+          _mb64.b64decode(_m_media.get("aes_key", "")) == _m_http.registered["aeskey"].encode(),
+          str(_m_media)[:160])
+    check("登记里 rawsize / filesize / md5 三样都对得上（错了对面解出来是灰块）",
+          _m_http.registered.get("rawsize") == len(_m_png)
+          and _m_http.registered.get("filesize") == len(_m_http.uploaded)
+          and _m_http.registered.get("rawfilemd5") == __import__("hashlib").md5(_m_png).hexdigest(),
+          str(_m_http.registered)[:200])
+
+    # ---- 5) 钉钉入站三种形态 / 出站如实说不发
+    _m_dt = [
+        _mdt2.extract_media({"msgtype": "picture", "content": {"downloadCode": "c1"}}),
+        _mdt2.extract_media({"msgtype": "file", "content": {"downloadCode": "c2", "fileName": "表.xlsx"}}),
+        _mdt2.extract_media({"msgtype": "richtext", "content": {"richText": [
+            {"text": "看这张"}, {"downloadCode": "c3", "type": "picture"}]}}),
+    ]
+    check("钉钉入站：纯图片 / 文件 / 富文本里的图，三种都挑得出来",
+          [x[0]["kind"] for x in _m_dt] == ["image", "file", "image"]
+          and _m_dt[1][0]["name"] == "表.xlsx"
+          and _m_dt[2][0]["download_code"] == "c3", str(_m_dt))
+    check("钉钉入站：只有文字的那条不凭空多出一个附件",
+          _mdt2.extract_media({"msgtype": "richtext",
+                               "content": {"richText": [{"text": "纯文字"}]}}) == [], "")
+    _m_dtch = _mdt2.DingTalk("dingtalk", {"client_id": "a", "client_secret": "b"})
+    _m_dtok, _m_dtinfo = _m_dtch.send_media({}, {"name": "x.png", "data": _m_png})
+    check("钉钉发附件如实回 False（sessionWebhook 只收 text —— 不假装成功）",
+          _m_dtok is False and "文字" in str(_m_dtinfo.get("error") or ""), str(_m_dtinfo))
+    check("钉钉换下载地址要 robotCode：内建机器人就是那个 Client ID",
+          _m_dtch.robot_code == "a"
+          and _mdt2.DingTalk("dingtalk", {"client_id": "a", "robot_code": "dingxyz"}).robot_code
+          == "dingxyz", "")
+
+    # ---- 6) 出站引用：markdown 就是合同
+    _m_txt = ("好了。\n\n![折线图](shot.png)\n\n[下载表格](scratch/x.xlsx)\n\n"
+              "原图见 https://example.com/x.png")
+    _m_clean, _m_refs = _mob.parse(_m_txt)
+    check("markdown 里的本地图片与文件都变成附件引用；网址原样留着（那不是附件）",
+          [r["path"] for r in _m_refs] == ["shot.png", "scratch/x.xlsx"]
+          and "https://example.com/x.png" in _m_clean, str(_m_refs))
+    check("正文里留一处人看得懂的记号（真发出去就到了；没发出去总管会补一句为什么）",
+          "〔图片 折线图〕" in _m_clean and "〔文件 下载表格〕" in _m_clean, _m_clean)
+    check("没有 alt 的图片用文件名当名字（不然「〔图片 〕」谁也看不懂）",
+          _mob.parse("![](a/b.png)")[1][0]["name"] == "b.png", "")
+
+    # ---- 7) 出站闸门：根目录 / 隐藏 / 空 / 太大 / 合计
+    try:
+        _m_base = _m_root / "workspace"
+        _m_base.mkdir(parents=True, exist_ok=True)
+        (_m_base / "a.png").write_bytes(_m_png)
+        (_m_base / ".secret").write_bytes(b"x")
+        (_m_base / "empty.txt").write_bytes(b"")
+        (_m_base / "big.bin").write_bytes(b"y" * 4096)
+        (_m_root / "outside.txt").write_bytes(b"x")
+        for _i in range(7):
+            (_m_base / f"f{_i}.png").write_bytes(_m_png + bytes([_i]))
+        _m_roots = [_m_base]
+        _m_p1, _m_sz1, _m_why1 = _mob.screen("a.png", _m_roots, _m_base)
+        check("能发的：工作区里真实存在的普通文件（相对路径按工作区解析）",
+              _m_p1 is not None and _m_sz1 == len(_m_png), _m_why1)
+        _m_bads = [
+            _mob.screen("../outside.txt", _m_roots, _m_base),
+            _mob.screen(".secret", _m_roots, _m_base),
+            _mob.screen("empty.txt", _m_roots, _m_base),
+            _mob.screen("big.bin", _m_roots, _m_base, max_bytes=1024),
+        ]
+        check("不能发的四类各给一句人话：跳出工作区 / 隐藏文件 / 空文件 / 太大",
+              all(p is None and w for p, _s, w in _m_bads)
+              and "工作区" in _m_bads[0][2] and "隐藏" in _m_bads[1][2]
+              and "空" in _m_bads[2][2] and "上限" in _m_bads[3][2], str(_m_bads))
+        _m_items, _m_notes = _mob.plan(
+            [{"path": "a.png", "name": "能发"}, {"path": "../outside.txt", "name": "外面"},
+             {"path": "empty.txt", "name": "空"}], _m_roots, _m_base)
+        check("plan：一个能发 + 两条带原因的说明（少发一个必须说清为什么）",
+              [x["name"] for x in _m_items] == ["a.png"] and len(_m_notes) == 2, str(_m_notes))
+        _m_many, _m_manynotes = _mob.plan(
+            [{"path": f"f{_i}.png", "name": f"第{_i}张"} for _i in range(7)],
+            _m_roots, _m_base)
+        check("一条答复最多发 5 个文件（多到那个数就是把目录倒出来，不是回答）",
+              len(_m_many) == 5 and any("最多发 5" in n for n in _m_manynotes), str(_m_manynotes))
+
+        # ---- 8) 落盘：同内容只存一份、名字跑不出目录、后缀按字节定
+        _m_save = _m_root / "assets"
+        _m_pa, _ = _mas.save(_m_save, _m_png, "图.png")
+        _m_pb, _ = _mas.save(_m_save, _m_png, "另一个名字.png")
+        _m_pc, _ = _mas.save(_m_save, _m_png + b"tail", "../../逃出去.txt")
+        check("同一份内容只落一个文件（哈希命名：同一张图发两次不长两份）",
+              _m_pa == _m_pb and len(list(_m_save.iterdir())) == 2, str(_m_pc))
+        check("对方给的名字跑不出 assets/（../../ 被剥成文件名本身）",
+              Path(_m_pc).parent == _m_save, _m_pc)
+        check("后缀按 magic bytes 定（一个自称 .txt 的 PNG 存成 .png）",
+              Path(_m_pc).suffix == ".png", _m_pc)
+        _m_bud, _m_budwhy = _mas.save(_m_save, b"\x00" * 64, "x.bin", budget=1)
+        check("媒体目录满了就不再收，且说清怎么腾（不静默丢）",
+              _m_bud == "" and "满" in _m_budwhy, _m_budwhy)
+
+        # ---- 9) 收下的东西怎么分：图进模型、其余留路径
+        _m_imgs, _m_files, _m_snotes = _mas.split_for_model([
+            {"path": "x.png", "name": "图", "image": True, "data": _m_png},
+            {"path": "y.xlsx", "name": "表", "image": False, "data": b"PK\x03\x04"},
+        ])
+        check("图进模型（带 mime）、文件只留路径（模型自己会去读）",
+              len(_m_imgs) == 1 and _m_imgs[0]["mime"] == "image/png"
+              and len(_m_files) == 1, str(_m_snotes))
+        _m_badimg, _m_badfiles, _m_badnotes = _mas.split_for_model([
+            {"path": "huge.png", "name": "巨图", "image": True,
+             "data": _png(9000, 9000)},
+        ])
+        check("像素超限的图不留半张在上下文里，而是**退成一份文件** + 一句为什么",
+              _m_badimg == [] and len(_m_badfiles) == 1 and _m_badnotes, str(_m_badnotes))
+
+        _m_colgot, _m_colnotes = _mas.collect(
+            [{}, {}], lambda spec, t: (None, "1 份媒体未接收（下载失败）"),
+            _m_root / "assets2", deadline=5, timeout=1)
+        check("下载失败不留半个文件，但每一份都留一句人话（静默少一张 = 丢消息）",
+              _m_colgot == [] and len(_m_colnotes) == 2, str(_m_colnotes))
+
+        # ---- 10) Manager：正文在前、附件在后；发不出去的留一句
+        class _MMgrCh:
+            """假频道：文字与附件分开记，能看见顺序。"""
+
+            name = "wechat"
+
+            def __init__(self) -> None:
+                self.texts = []
+                self.medias = []
+                self.order = []
+
+            def send_text(self, msg, text):
+                self.texts.append(text)
+                self.order.append("text")
+                return True, {"http": 200}
+
+            def send_media(self, msg, item):
+                self.medias.append(item.get("name"))
+                self.order.append("media")
+                return True, {}
+
+            def stop(self):
+                return None
+
+        _ccfg.save(_m_root, "wechat", {"enabled": True})
+        _m_mgr = _ChManager(_ChRt(), _ChHub(), _m_root)
+        _m_ch = _MMgrCh()
+        _m_mgr.chans["wechat"] = _m_ch
+        _m_tk = _m_mgr.bus.open("assistant", "wechat:user:u1")
+        _m_tk.extra = {"msg": {"text": "看图", "kind": "user", "peer_id": "u1",
+                               "display": "张三", "msg_id": "z1", "reply_token": "ct"},
+                       "channel": "wechat"}
+        _m_mgr._reply(_m_tk, {"status": "completed", "text": "画好了。\n\n![图](a.png)"})
+        check("回答里点名的图真的发出去，而且**正文在前、附件在后**",
+              _m_ch.order == ["text", "media"] and _m_ch.medias == ["a.png"], str(_m_ch.order))
+        check("那条正文里不再是一段 markdown（人看到的是一句人话 + 一张图）",
+              "![" not in _m_ch.texts[0] and "画好了" in _m_ch.texts[0], _m_ch.texts[0][:120])
+
+        _m_ch.texts.clear()
+        _m_ch.medias.clear()
+        _m_ch.order.clear()
+        _m_tk2 = _m_mgr.bus.open("assistant", "wechat:user:u2")
+        _m_tk2.extra = {"msg": {"text": "看外面的", "kind": "user", "peer_id": "u2",
+                                "display": "李四", "msg_id": "z2", "reply_token": "ct"},
+                        "channel": "wechat"}
+        _m_mgr._reply(_m_tk2, {"status": "completed", "text": "给你。\n\n![外面](../outside.txt)"})
+        check("指向工作区外的引用**不发**，而且正文里明说没发（一句话换不来一个文件）",
+              _m_ch.medias == [] and "没有发送" in _m_ch.texts[0], _m_ch.texts[0][:200])
+
+        # ---- 11) 投递：图跟着一起交给小助理
+        class _MMediaHub(_ChHub):
+            def __init__(self) -> None:
+                super().__init__()
+                self.pics = []
+
+            def send_turn(self, pid, text, images=None):
+                self.pics.append(images)
+                return super().send_turn(pid, text, images)
+
+        _m_hub = _MMediaHub()
+        _m_mgr2 = _ChManager(_ChRt(), _m_hub, _m_root)
+        _m_mgr2.chans["wechat"] = _MMgrCh()
+        _m_res = _m_mgr2._deliver("wechat", {
+            "text": "这是什么", "kind": "user", "peer_id": "u9", "display": "王五",
+            "msg_id": "mm1", "reply_token": "ct",
+            "images": [{"name": "x.png", "mime": "image/png", "data": _m_png}]})
+        check("收到图就随那一句一起交给小助理（不是把 [图片] 三个字交上去）",
+              _m_res.get("status") == "ok" and _m_hub.pics and _m_hub.pics[0]
+              and _m_hub.pics[0][0]["name"] == "x.png", str(_m_hub.pics)[:160])
+        # ---- 12) 去重不许吃掉连发的图
+        # 三张不同的图，正文都是「[图片]」——「同人同文本」那条去重会把后两张吃掉，
+        # 而它们是完全不一样的两张图。判据：带媒体的消息只走消息 id 那一道。
+        _m_dd = _mwc2.WeChat("wechat", {"_data_dir": str(_m_root)})
+        _m_d1 = _m_dd._duplicate({"msg_id": "i1", "text": "[图片]", "user_id": "u",
+                                  "has_media": True})
+        _m_d2 = _m_dd._duplicate({"msg_id": "i2", "text": "[图片]", "user_id": "u",
+                                  "has_media": True})
+        _m_d3 = _m_dd._duplicate({"msg_id": "i2", "text": "[图片]", "user_id": "u",
+                                  "has_media": True})
+        check("连发两张图不会被「同人同文本」吃掉（正文一样，但它们是两张图）",
+              _m_d1 is False and _m_d2 is False, f"{_m_d1} {_m_d2}")
+        check("同一条消息重投仍然只处理一次（消息 id 那一道没被让开）",
+              _m_d3 is True, str(_m_d3))
+        _m_t1 = _m_dd._duplicate({"msg_id": "t1", "text": "在吗", "user_id": "u"})
+        _m_t2 = _m_dd._duplicate({"msg_id": "t2", "text": "在吗", "user_id": "u"})
+        check("纯文字那条去重还在（游标回退时不该回两遍同一句）",
+              _m_t1 is False and _m_t2 is True, f"{_m_t1} {_m_t2}")
+
+        _m_mgr2.stop()
+        _m_mgr.stop()
+    finally:
+        _ch_rmtree(_m_root, ignore_errors=True)
+
     print("[14c] 模型层错误**原样透传** —— 不挑字段、不拼接、不改写")
     # 判据：错误从产生它的那一层到屏幕，只允许一件事 —— 序列化成文本。
     # 以前 errText 写 `e.message || e.code`：data.reason / retryable / detail 全丢，

@@ -77,6 +77,18 @@ class Channel:
         """
         raise NotImplementedError
 
+    def send_media(self, msg: Dict[str, Any], item: Dict[str, Any]) -> tuple[bool, Dict[str, Any]]:
+        """把一个附件发回 ``msg`` 的来源会话 → ``(送到没送到, 细节)``。
+
+        ``item`` 是 ``{"name": 给人看的名, "data": 字节}`` —— 这里**只给字节**，
+        不交给它路径：频道不认识工作区的目录结构，也不该为了发一个文件去读盘。
+
+        默认实现是「这条频道不发附件」而不是抛异常：钉钉的 Stream 回话只有
+        ``sessionWebhook`` 那一条 HTTP，它只收文字 —— 那是一个**事实**，
+        该被如实说出来，而不是让调用方去猜为什么要 try/except。
+        """
+        return False, {"error": "这条频道只能发文字，附件没发出去"}
+
     # -- 工具 -----------------------------------------------------------
     @property
     def stopping(self) -> bool:

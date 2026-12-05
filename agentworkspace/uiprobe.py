@@ -608,6 +608,11 @@ def _judge(r: dict, box: dict, disk: dict, api: dict) -> list[dict]:
                and "/help" in str(box.get("chanHint"))
                and box.get("chanHintShown") is True,
          "detail": str(box.get("chanHint"))[:120]},
+        {"name": "设置页写着能收图、能发文件，且把「钉钉只发文字」写在明处",
+         "ok": "图片" in str(box.get("chanHint"))
+               and "钉钉只发文字" in str(box.get("chanHint"))
+               and box.get("chanHintShown") is True,
+         "detail": str(box.get("chanHint"))[:160]},
         {"name": "点「管理」→ 抽屉真的打开（display 不是 none）",
          "ok": box.get("chOpen") is True and box.get("chDisplay") == "grid",
          "detail": f"{box.get('chOpen')} / {box.get('chDisplay')}"},

@@ -6,6 +6,8 @@
     get_json(url, params)        拿二维码、查扫码状态
     post_json(url, payload)      换 Stream 接入点、发消息
     post_json_status(...)        **不抛**非 2xx，把状态码与正文交回去
+    get_bytes(url, max_bytes)    下载二进制（收到的图 / 文件），**边收边量**
+    post_bytes(url, data)        上传二进制（微信 CDN），要读响应头
 
 第三条是钉钉的 `sessionWebhook` 要的：42001 表示「webhook 过期」，那是一个**要处理**
 的返回值，不是异常 —— 抛出来调用方只会记一句「发送失败」，而人想知道的是「它过期了」。
@@ -21,7 +23,7 @@ import json
 import urllib.error
 import urllib.request
 from typing import Any, Dict, Optional
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlparse
 
 USER_AGENT = "agentworkspace-channel/1.0"
 
@@ -124,3 +126,90 @@ def post_json_status(url: str, payload: Optional[Dict[str, Any]] = None,
         return 0, str(exc.reason)
     except TimeoutError:
         return 0, "timeout"
+
+
+def _read_capped(resp, max_bytes: int) -> bytes:
+    """从响应里读字节，**边收边量**：超限就当场停，不为一份会被拒的内容先读进内存。
+
+    ``max_bytes <= 0`` 表示不设上限（调用方自己担保）。分块读而不是 ``resp.read()``：
+    后者会把整份内容一次性放进内存，而「它有多大」恰恰是我们要先知道的事。
+    """
+    if max_bytes <= 0:
+        return resp.read()
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = resp.read(min(65536, max_bytes - total + 1))
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise HttpError(f"内容超过上限 {max_bytes} 字节", status=0)
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def get_bytes(url: str, *, timeout: float = 15.0, max_bytes: int = 0,
+              headers: Optional[Dict[str, str]] = None) -> bytes:
+    """GET 一段二进制；2xx 之外抛 :class:`HttpError`。
+
+    两条频道的收媒体都走这里（微信 CDN / 钉钉换出来的 downloadUrl）。失败原因里
+    **不带 URL** —— 它含下载凭证，而那句话会进正文 → 模型上下文 → 可能原样回给
+    对方。详情留给调用方的日志。
+    """
+    hdrs: Dict[str, str] = {"User-Agent": USER_AGENT}
+    if headers:
+        hdrs.update(headers)
+    req = urllib.request.Request(url, headers=hdrs, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return _read_capped(resp, max_bytes)
+    except urllib.error.HTTPError as exc:
+        raise HttpError(f"HTTP {exc.code}（{_host(url)}）", status=exc.code) from exc
+    except urllib.error.URLError as exc:
+        raise HttpError(f"连接 {_host(url)} 失败：{exc.reason}") from exc
+    except TimeoutError as exc:
+        raise HttpError(f"{_host(url)} 超时（{timeout}s）") from exc
+    except (OSError, http.client.HTTPException) as exc:
+        raise HttpError(f"{_host(url)} 读取失败：{type(exc).__name__}: {exc}") from exc
+
+
+def post_bytes(url: str, data: bytes, *, headers: Optional[Dict[str, str]] = None,
+               timeout: float = 60.0) -> tuple[int, Dict[str, str], bytes]:
+    """POST 一段二进制，返回 ``(状态码, 响应头（小写键）, 正文)``；非 2xx 抛。
+
+    为什么要读**响应头**：微信 CDN 上传成功后把落点放在 ``x-encrypted-param`` 里，
+    正文可能是空的 —— 只看正文会以为「传了个寂寞」。
+    """
+    hdrs: Dict[str, str] = {"User-Agent": USER_AGENT,
+                            "Content-Type": "application/octet-stream"}
+    if headers:
+        hdrs.update(headers)
+    req = urllib.request.Request(url, data=data, headers=hdrs, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            status = getattr(resp, "status", 200)
+            got = {str(k).lower(): str(v) for k, v in resp.headers.items()}
+            return status, got, resp.read()
+    except urllib.error.HTTPError as exc:
+        body = b""
+        try:
+            body = exc.read() or b""
+        except Exception:                       # noqa: BLE001
+            pass
+        raise HttpError(f"HTTP {exc.code}（{_host(url)}）：{body[:200]!r}",
+                        status=exc.code, body=body.decode("utf-8", "replace")) from exc
+    except urllib.error.URLError as exc:
+        raise HttpError(f"连接 {_host(url)} 失败：{exc.reason}") from exc
+    except TimeoutError as exc:
+        raise HttpError(f"{_host(url)} 超时（{timeout}s）") from exc
+    except (OSError, http.client.HTTPException) as exc:
+        raise HttpError(f"{_host(url)} 读取失败：{type(exc).__name__}: {exc}") from exc
+
+
+def _host(url: str) -> str:
+    """地址的主机名 —— 错误文案里可以出现它，但不能出现整条地址（带凭证）。"""
+    try:
+        return urlparse(url).hostname or "远端"
+    except ValueError:
+        return "远端"
