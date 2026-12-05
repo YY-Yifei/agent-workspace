@@ -1210,6 +1210,35 @@ def _run() -> int:
         check("一般失败 → 重连中，且给出退避秒数（不是立刻重试）",
               _ch_ws.phase == _cst.BACKOFF and _ch_ws.next_retry_in() >= 0, "")
 
+        # ---- 2b) 进度 ≠ 错误（第75轮：微信永远停在「正在拿二维码」）
+        # 两件事混在一个字段里就会出这种事故：`error` 在界面上是「出错了」（标红、
+        # #chmsg 用 bad 类），而扫码那一路把它当进度用。前端把「error 非空」当失败
+        # → 第一次轮询（400ms，图还没到）就退出，人永远看到那句进度。
+        # 判据拆开：**进度走 note，error 只给出错**；changed 也要认文案变化 ——
+        # 二维码到达时 phase 还是 need_login，只看 phase 的话这次变化整个被丢掉。
+        _ch_nt = _cst.State("wechat")
+        _ch_nt.configure(ready=True, enabled=True, need_login=True)
+        _ch_nt.need_login("正在拿二维码…")
+        check("进度写进 note，error 仍然是空的（error 只有一个语义：出错了）",
+              _ch_nt.note == "正在拿二维码…" and _ch_nt.error == "",
+              f"note={_ch_nt.note!r} error={_ch_nt.error!r}")
+        _ch_same = _ch_nt.need_login("正在拿二维码…")
+        check("同一句话再说一遍 → 不算变化（_wait_scan 每 1.5 秒报一次，别刷屏）",
+              _ch_same is False, str(_ch_same))
+        _ch_moved = _ch_nt.need_login("请用微信扫码（服务端给的图片）")
+        check("**同一 phase 里换一句话也算变化** —— 二维码到达时 phase 不变，"
+              "漏了这条，界面就永远收不到「请用微信扫码」",
+              _ch_moved is True and _ch_nt.note == "请用微信扫码（服务端给的图片）",
+              f"{_ch_moved} {_ch_nt.note!r}")
+        check("note 进 as_dict（界面靠它显示进度；不进就等于没写）",
+              _ch_nt.as_dict().get("note") == "请用微信扫码（服务端给的图片）",
+              str(sorted(_ch_nt.as_dict())))
+        _ch_nt.expired("二维码已过期，请重新生成")
+        check("过期也是「进度」不是「出错」（这一档是安静的：再点一次就好）",
+              _ch_nt.phase == _cst.EXPIRED and _ch_nt.error == ""
+              and "过期" in _ch_nt.note,
+              f"{_ch_nt.phase} {_ch_nt.error!r} {_ch_nt.note!r}")
+
         # ---- 3) 钉钉：Stream 的几处硬形状
         _ch_pl = _cdt.open_payload("cid", "sec", with_ip=False)
         check("换接入点只要 clientId + clientSecret + 订阅 + ua（多要一个都是多要）",
@@ -1561,6 +1590,104 @@ def _run() -> int:
         check("写了 bot_token 之后 → 不再需要扫码",
               _ch_mgr2._needs_login("wechat") is False, "")
         _ch_mgr2.stop()
+
+        # ---- 8a) 真跑一次扫码：**码到了必须推一条，而且它带着 qr=True**
+        # 这一条是第75轮的正面判据。之前只验了「状态机能到 need_login」，
+        # 于是「拿到码之后推不出去」这个真事故一条门都没碰到。
+        _ch_qr_root = Path(_ch_mkdtemp(prefix="aw-qr-"))
+        _ch_qr_prev = _cwc.get_json
+        _ch_qr_status = {"v": "wait"}
+        _ch_qr_content = "https://liteapp.weixin.qq.com/q/7GiQu1?qrcode=3ed69ff8409f5094571dcdcc5eb741f0"
+
+        def _ch_qr_net(url, **kw):
+            if url.endswith("/get_bot_qrcode"):
+                return {"ret": 0, "qrcode": "3ed69ff8409f5094571dcdcc5eb741f0",
+                        "qrcode_img_content": _ch_qr_content}
+            if url.endswith("/get_qrcode_status"):
+                return {"ret": 0, "status": _ch_qr_status["v"]}
+            return {}
+
+        _ch_qr_rt = _ChRt()
+        _ch_qr_mgr = None
+        try:
+            _cwc.get_json = _ch_qr_net
+            _ch_qr_mgr = _ChManager(_ch_qr_rt, _ChHub(), _ch_qr_root)
+            _ch_qr_mgr.login("wechat")
+            _ch_qr_deadline = _ch_now() + 10
+            while _ch_now() < _ch_qr_deadline and not _ch_qr_mgr.qr_png("wechat"):
+                time.sleep(0.05)
+            # **必须解一层**：假 `_ChRt.publish(kind, **kw)` 存的是 `(kind, kw)`，
+            # 而状态在 `kw["data"]` 里。第一版直接读 kw.get("note") ——
+            # note 读成空串（两条假红），「error 从未被写过」读到的全是 None
+            # （一条假绿）。门自己假绿比没有门更坏，所以这层解包要留着。
+            _ch_qr_pubs = [dict(d.get("data") or {}) for _, d in _ch_qr_rt.evs]
+            _ch_qr_notes = [str(d.get("note") or "") for d in _ch_qr_pubs]
+            check("真跑一次 login：码到了**真的推了一条**「请用微信扫码」",
+                  any("请用微信扫码" in n for n in _ch_qr_notes), str(_ch_qr_notes)[:200])
+            check("那条推送里带着 qr=True（前端就是靠这个字段显示图片的）",
+                  any(d.get("qr") is True and "请用微信扫码" in str(d.get("note") or "")
+                      for d in _ch_qr_pubs), str(_ch_qr_pubs)[:300])
+            check("整段扫码过程里 error 一次都没被写过（进度不是错误）",
+                  all(not d.get("error") for d in _ch_qr_pubs),
+                  str([d.get("error") for d in _ch_qr_pubs])[:200])
+            check("同一句「等待扫码」只推一次（4 秒里 _wait_scan 报了 2 次以上）",
+                  sum(1 for n in _ch_qr_notes if n.startswith("等待扫码")) <= 1,
+                  str(_ch_qr_notes)[:200])
+            _ch_qr_png = _ch_qr_mgr.qr_png("wechat")
+            check("总管手上真有一张 PNG（不是空字节：空的话 <img> 是一块白）",
+                  _ch_qr_png[:8] == _cqr.PNG_MAGIC and len(_ch_qr_png) > 200,
+                  f"{len(_ch_qr_png)} 字节")
+
+            # 平台说 expired → 图必须撤掉，否则界面还摆着一张扫不动的码
+            _ch_qr_status["v"] = "expired"
+            _ch_qr_wait = _ch_now() + 10
+            while _ch_now() < _ch_qr_wait and _ch_qr_mgr.qr_png("wechat"):
+                time.sleep(0.05)
+            check("平台说 expired 之后 PNG 立刻撤掉（过期的码不该还挂在界面上）",
+                  _ch_qr_mgr.qr_png("wechat") == b"",
+                  f"{len(_ch_qr_mgr.qr_png('wechat'))} 字节")
+
+            # 线程里抛的**非 HttpError** 也必须落到状态机。
+            # `WeChat.login()` 只捕 HttpError；旧 `_work` 没有兜底，于是别的异常
+            # 让后台线程静默死掉，而 note 早就是「正在拿二维码…」—— 界面僵在那句上。
+            # 这是同一个症状的**第二条入口**，一条门都不许漏。
+            _ch_qr2_root = Path(_ch_mkdtemp(prefix="aw-qr2-"))
+            _ch_qr2_rt = _ChRt()
+            _ch_qr2_mgr = None
+
+            def _ch_qr_boom(*a, **k):
+                raise ValueError("二维码内容不是人能编码的东西")
+
+            _ch_qr_prev2 = _cwc.content_to_png if hasattr(_cwc, "content_to_png") else None
+            import agentworkspace.channels.qr as _cqr2
+            _ch_qr2_prev = _cqr2.content_to_png
+            try:
+                _cqr2.content_to_png = _ch_qr_boom
+                _ch_qr2_mgr = _ChManager(_ch_qr2_rt, _ChHub(), _ch_qr2_root)
+                _ch_qr2_mgr.login("wechat")
+                _ch_qr2_dead = _ch_now() + 8
+                _ch_qr2_ok = False
+                while _ch_now() < _ch_qr2_dead:
+                    _ch_qr2_st = _ch_qr2_mgr.status()["wechat"]
+                    if _ch_qr2_st.get("phase") == "backoff":
+                        _ch_qr2_ok = True
+                        break
+                    time.sleep(0.05)
+                _ch_qr2_st = _ch_qr2_mgr.status()["wechat"]
+                check("扫码线程抛了**非 HttpError** 的异常 → 状态落到 backoff，"
+                      "而不是僵在「正在拿二维码…」（旧 _work 没兜底就在这里死线程）",
+                      _ch_qr2_ok and "扫码时出错" in str(_ch_qr2_st.get("error") or ""),
+                      f"{_ch_qr2_st.get('phase')} {_ch_qr2_st.get('error')!r}")
+            finally:
+                _cqr2.content_to_png = _ch_qr2_prev
+                if _ch_qr2_mgr is not None:
+                    _ch_qr2_mgr.stop()
+                _ch_rmtree(_ch_qr2_root, ignore_errors=True)
+        finally:
+            _cwc.get_json = _ch_qr_prev
+            if _ch_qr_mgr is not None:
+                _ch_qr_mgr.stop()
+            _ch_rmtree(_ch_qr_root, ignore_errors=True)
     finally:
         _ch_rmtree(_ch_root, ignore_errors=True)
 

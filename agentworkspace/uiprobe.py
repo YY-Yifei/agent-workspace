@@ -473,6 +473,26 @@ def _probe(port: int) -> dict:
                 "document.querySelector('#cmask').classList.contains('on')")
             box["chWxNote"] = win.evaluate_js(
                 "(document.querySelector('#chqrnote')||{}).textContent||''")
+
+            # ---- 扫码那条路**真跑一遍**（第75轮）--------------------------
+            # 事故：进度「正在拿二维码…」被写进 error，前端把「error 非空」当失败，
+            # 第一次轮询（400ms，图还没到）就 return —— 人永远看到那句进度。
+            # 这里用假 fetch 复现那个时序（**故意把进度放在 error 里**，即旧后端的
+            # 形状）：前两次轮询 qr=false，第三次才有图。界面必须等到第三次。
+            win.evaluate_js(JS_QR_FLOW)
+            _qr_deadline = time.time() + 30
+            _qr_got: dict = {}
+            while time.time() < _qr_deadline:
+                _raw = win.evaluate_js("JSON.stringify(window.__qr||{})")
+                try:
+                    _qr_got = json.loads(_raw or "{}")
+                except ValueError:
+                    _qr_got = {}
+                if _qr_got.get("done"):
+                    break
+                time.sleep(0.2)
+            box["qrFlow"] = json.dumps(_qr_got, ensure_ascii=False)
+
             win.evaluate_js("document.querySelector('#chcancel').click()")
             box["chClosed"] = win.evaluate_js(
                 "!document.querySelector('#cmask').classList.contains('on')")
@@ -514,6 +534,55 @@ def _probe(port: int) -> dict:
     return box
 
 
+JS_QR_FLOW = r"""
+(function(){
+  window.__qr = {done:false};
+  var realFetch = window.fetch;
+  var fields = (CH && CH.fields) || {};      /* 沿用真字段表，别把抽屉画空 */
+  var n = 0;
+  window.fetch = function(url, opt){
+    var u = String(url);
+    if (u.indexOf('/api/channels/login') === 0) {
+      return Promise.resolve({json: function(){ return Promise.resolve(
+        {status:'ok', message:'正在拿二维码…'}); }});
+    }
+    if (u.indexOf('/api/channels') === 0) {
+      n += 1;
+      /* 进度写在 **error** 里 —— 这就是修前后端的形状，故意保留：
+         新前端不看 error，只认 phase / note。 */
+      var st = {phase:'need_login', label:'待扫码', error:'正在拿二维码…',
+                note:'正在拿二维码…', qr:false, login:true, bound:false,
+                configured:true, missing:[], enabled:false, at_only:true,
+                pid:'assistant'};
+      if (n >= 3) {
+        st.error = '';
+        st.note = '请用微信扫码（本地把这段内容编码的）';
+        st.qr = true;
+      }
+      return Promise.resolve({json: function(){ return Promise.resolve(
+        {channels:{wechat:st, dingtalk:{}}, fields:fields,
+         bind:['dingtalk','wechat']}); }});
+    }
+    return realFetch.apply(window, arguments);
+  };
+  chCur = 'wechat';
+  loginChannel().then(function(){
+    var img = document.querySelector('#chqrimg');
+    window.__qr = {done:true, polls:n,
+      src: (img && img.getAttribute('src')) || '',
+      hidden: !!(img && img.hidden),
+      msg: (document.querySelector('#chmsg')||{}).textContent||'',
+      open: document.querySelector('#cmask').classList.contains('on')};
+    window.fetch = realFetch;          /* 收工：把真 fetch 装回去 */
+    loadChannels();                    /* 状态回真 —— 后面几步还在用 CH */
+  }).catch(function(e){
+    window.__qr = {done:true, polls:n, err:String(e)};
+    window.fetch = realFetch;
+  });
+  return 'started';
+})()
+"""
+
 def _judge(r: dict, box: dict, disk: dict, api: dict) -> list[dict]:
     drag = r.get("drag") or {}
     gear = r.get("gear") or {}
@@ -522,11 +591,13 @@ def _judge(r: dict, box: dict, disk: dict, api: dict) -> list[dict]:
     try:
         secvals = json.loads(box.get("chSecretVals") or "[]")
         qrr = json.loads(box.get("qrRoute") or "{}")
+        qrf = json.loads(box.get("qrFlow") or "{}")
         # 读不出来 = 收集器没装上（或这一轮没跑到收尾）→ 不算过，不给假绿
         jserrs = json.loads(box.get("jsErrors") or "null")
     except ValueError:
         secvals = None
         qrr = {}
+        qrf = {}
         jserrs = None
     return [
         {"name": "有页面的程序是两栏，中缝有抓手",
@@ -669,6 +740,14 @@ def _judge(r: dict, box: dict, disk: dict, api: dict) -> list[dict]:
          "ok": jserrs == [], "detail": str(box.get("jsErrors"))[:300]},
         {"name": "取消能关掉抽屉，设置面板还在（回到上一层，不是整页塌掉）",
          "ok": box.get("chClosed") is True and box.get("maskStillOpen") is True},
+        {"name": "点「扫码绑定」：进度先到、图后到 → 界面**等到图**（修前 400ms 就退出）",
+         "ok": (lambda q: isinstance(q, dict) and q.get("done") is True
+                and not q.get("err") and q.get("hidden") is False
+                and "/api/channels/qr?name=wechat" in str(q.get("src")))(qrf),
+         "detail": str(box.get("qrFlow"))[:300]},
+        {"name": "图出现之后那句话换成「用微信扫这张码」（不是一直挂着进度）",
+         "ok": "用微信扫这张码" in str((qrf or {}).get("msg")),
+         "detail": str((qrf or {}).get("msg"))[:120]},
         {"name": "二维码那条路由真打一次不崩（没码时 404 + 一句人话，不是 500）",
          "ok": (lambda q: isinstance(q, dict) and q.get("status") in (200, 404))(qrr),
          "detail": str(box.get("qrRoute"))[:200]},

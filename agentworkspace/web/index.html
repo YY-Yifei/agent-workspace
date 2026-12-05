@@ -2231,9 +2231,12 @@ function paintChannels() {
   box.innerHTML = Object.entries(CH.channels || {}).map(([name, st]) => {
     const f = (CH.fields || {})[name] || {};
     const cls = PHASE_CLS[st.phase] || '';
+    /* 三种尾巴，语义不同：error = 出错（红）；note = 进度（在拿码 / 等扫码）；
+       还没扫码 = 还差人动手。进度**不是**错，所以它排在中间。 */
     const tail = st.error ? ` · ${st.error}`
-      : (st.login && !st.bound ? ' · 还没扫码'
-        : (st.configured ? '' : ` · 还差 ${(st.missing || []).length} 项`));
+      : (st.note ? ` · ${st.note}`
+        : (st.login && !st.bound ? ' · 还没扫码'
+          : (st.configured ? '' : ` · 还差 ${(st.missing || []).length} 项`)));
     return `<div class="chrow" data-name="${esc(name)}">
       <i class="dot ${cls}" aria-hidden="true"></i>
       <span class="nm">${esc(f.label || name)}</span>
@@ -2325,6 +2328,13 @@ async function saveChannel(e) {
   $('#chwhy').textContent = now.configured ? '' : `还差：${(now.missing || []).join('、')}`;
 }
 
+/* 扫码绑定：一点就开始拿码。**码是后台线程拿的**（不能在请求里等三分钟），
+   所以这里再轮询一小段等它出现。
+
+   **失败判据是 phase，不是「error 非空」** —— 第75轮就这样挂过：进度
+   「正在拿二维码…」原先塞在 error 字段里，第一次轮询（400ms，图还没到）
+   就把它当成失败退出了，界面永远停在「正在拿二维码」。现在 error 只由
+   backoff / denied 这类真失败写，进度走 note。 */
 async function loginChannel() {
   if (!chCur) return;
   const btn = $('#chlogin');
@@ -2335,15 +2345,26 @@ async function loginChannel() {
     body: JSON.stringify({ name: chCur }),
   }).then((x) => x.json()).catch((err) => ({ status: 'bad', error: String(err) }));
   btn.disabled = false;
-  if (!r || r.status !== 'ok') { chHint((r && (r.message || r.error)) || '拿不到二维码', 'bad'); return; }
-  /* 图是后台线程拿的（不能在请求里等三分钟）—— 所以这里**等一下就重拉状态**，
-     直到 qr 出现。只轮询这一小段：拿到图就停，之后状态靠事件流推。 */
-  for (let i = 0; i < 20; i += 1) {
+  if (!r || r.status !== 'ok') {
+    chHint((r && (r.message || r.error)) || '拿不到二维码', 'bad');
+    return;
+  }
+  /* 50 × 400ms = 20 秒。等的是**一张真图**，不是等请求返回 —— 网络慢的时候
+     微信那边几百毫秒到几秒都有可能，等太短等于逼人再点一次。 */
+  for (let i = 0; i < 50; i += 1) {
     await new Promise((ok) => setTimeout(ok, 400));
     await loadChannels();
     const now = ((CH && CH.channels) || {})[chCur] || {};
     if (CH && now.qr) { openChannel(chCur); chHint('用微信扫这张码'); return; }
-    if (now.error) { chHint(now.error, 'bad'); return; }
+    if (now.phase === 'denied' || now.phase === 'backoff') {
+      chHint(now.error || '拿不到二维码', 'bad');
+      return;
+    }
+    if (now.phase === 'expired') {
+      chHint(now.note || '码过期了，再点一次', 'bad');
+      return;
+    }
+    if (now.note) chHint(now.note);      /* 进度照说，但**不退出** */
   }
   chHint('还没拿到二维码，稍等一会儿再点一次', 'bad');
 }

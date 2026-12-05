@@ -459,6 +459,10 @@ class WeChat(Channel):
             self._load_state()
             if self.bot_token:
                 return True
+            # 上一张码（可能早就过期）别再摆着：新的一次登录先把它清掉。
+            # 否则「再点一次」时，人看到的是上一次那张已经扫不动的图 ——
+            # 而状态字却写着「正在拿二维码」，两句话互相矛盾。
+            self._qr_png, self._qr_note, self._qr_at = b"", "", 0.0
             self.state("login", "正在拿二维码…")
             try:
                 data = get_json(f"{self.base_url}/ilink/bot/get_bot_qrcode",
@@ -508,6 +512,7 @@ class WeChat(Channel):
                 self.state("online", "", {"base_url": self.base_url})
                 return True
             if state == "expired":
+                self._qr_png = b""          # 过期的码不该还挂在界面上让人扫
                 self.state("expired", "二维码已过期，请重新生成")
                 return False
             # 其余状态（等待扫码 / 已扫码待确认）平台没给固定枚举 —— **原样记着**，
@@ -515,6 +520,7 @@ class WeChat(Channel):
             if state:
                 self.state("login", f"等待扫码（平台状态：{state}）")
             self._stop.wait(1.5)
+        self._qr_png = b""              # 同上：等超时了，那张码也已经没用了
         self.state("expired", "等扫码超时，请重新生成")
         return False
 

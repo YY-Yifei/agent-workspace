@@ -79,7 +79,8 @@ def backoff_for(retries: int) -> float:
 class State:
     """一个频道的运行时状态。**只有这里能改它**，别处一律读。"""
 
-    __slots__ = ("name", "phase", "since", "last_ok", "retries", "error", "detail")
+    __slots__ = ("name", "phase", "since", "last_ok", "retries", "error",
+                 "note", "detail")
 
     def __init__(self, name: str, phase: str = UNCONFIGURED) -> None:
         self.name = name
@@ -87,17 +88,30 @@ class State:
         self.since = time.time()
         self.last_ok = 0.0
         self.retries = 0
-        self.error = ""          # 人话（一句），原样上屏
+        self.error = ""          # **出错了**：人话（一句），原样上屏，界面标红
+        self.note = ""           # **进度**：人话（一句），原样上屏，不是错
         self.detail = None       # 平台给的结构（原样，不加工 —— 老口径）
 
     # -- 迁移 ---------------------------------------------------------
-    def _to(self, phase: str, error: str = "", detail=None) -> bool:
-        """换档。返回**是否真的变了** —— 没变就不该广播。"""
-        changed = phase != self.phase
+    def _to(self, phase: str, error: str = "", detail=None, note: str = "") -> bool:
+        """换档。返回**是否真的变了** —— 没变就不该广播。
+
+        「变了」包含 **人话也变了**（第75轮的真因）：二维码一到，phase 还是
+        ``need_login``，变的只是那句「正在拿二维码…」→「请用微信扫码（…）」。
+        只看 phase 的话这次变化被丢掉，界面就永远停在「正在拿二维码」——
+        那不是某个分支忘了推，是这条判据本身漏了一整类变化。
+
+        同一句话重复设置不算变化：``_wait_scan`` 每 1.5 秒报一次「等待扫码」，
+        每次都广播等于把信号埋进噪音。
+        """
+        phase_changed = phase != self.phase
+        changed = (phase_changed or (error or "") != self.error
+                   or (note or "") != self.note)
         self.phase = phase
-        if changed:
+        if phase_changed:
             self.since = time.time()
         self.error = error or ""
+        self.note = note or ""
         self.detail = detail if error else None
         return changed
 
@@ -132,13 +146,18 @@ class State:
         self.retries = 0
         return self._to(ONLINE)
 
-    def need_login(self, why: str = "") -> bool:
-        """还没绑定（扫码类）。不是错，是「等人扫一下」。"""
-        return self._to(NEED_LOGIN, why)
+    def need_login(self, note: str = "") -> bool:
+        """还没绑定（扫码类）。不是错，是「等人扫一下」。
 
-    def expired(self, why: str = "") -> bool:
+        ``note`` 是**进度**（「正在拿二维码…」/「请用微信扫码（…）」），走 ``note``
+        而不是 ``error``：``error`` 只有一个语义 —— 出错了。第75轮的真因就是进度
+        塞进了 error，界面拿它当失败，第一次轮询就退出，永远停在「正在拿二维码」。
+        """
+        return self._to(NEED_LOGIN, note=note)
+
+    def expired(self, note: str = "") -> bool:
         """二维码过期 / 等扫码超时：再点一次就好，所以它是安静的。"""
-        return self._to(EXPIRED, why)
+        return self._to(EXPIRED, note=note)
 
     def fail(self, error: str, detail=None, denied: bool = False) -> bool:
         """一次失败。``denied``=平台明确拒绝凭据（再试没用）。"""
@@ -195,5 +214,6 @@ class State:
             "retries": self.retries,
             "next_retry_in": round(self.next_retry_in(), 1),
             "error": self.error,
+            "note": self.note,
             "detail": self.detail,
         }

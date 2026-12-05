@@ -233,9 +233,10 @@ class Manager:
         elif kind == "denied":
             changed = st.fail(error or "凭据被拒绝", detail, denied=True)
         elif kind == "login":
-            changed = st.need_login(error)
+            # 这一类报的是**进度**（正在拿码 / 请用微信扫码 / 等待扫码），不是错。
+            changed = st.need_login(note=error)
         elif kind == "expired":
-            changed = st.expired(error)
+            changed = st.expired(note=error)
         else:
             changed = st.fail(error or "连接失败", detail)
         if changed:
@@ -298,11 +299,20 @@ class Manager:
                             self._on_state(n, kind, error, detail))
             self.chans[name] = ch
         st = self.states[name]
-        st.need_login("正在拿二维码…")
+        st.need_login(note="正在拿二维码…")
         self.publish(name)
 
         def _work() -> None:
-            ok = ch.login()
+            # **兜底必须有**：`WeChat.login()` 只捕 HttpError。任何别的异常都会让
+            # 这条后台线程静默死掉，而上面那句 note 早就推进去了 —— 界面上就是
+            # 一句永不消失的「正在拿二维码…」（第75轮症状的第二条入口）。
+            # 线程里出的事，必须落回状态机：人要知道出了什么，而不是看一句僵住的进度。
+            try:
+                ok = ch.login()
+            except Exception as exc:           # noqa: BLE001
+                st.fail(f"扫码时出错：{type(exc).__name__}: {exc}")
+                self.publish(name)
+                return
             if ok:
                 # 扫上了：立刻把它当成「启用 + 开跑」，人不用再点一次保存。
                 try:
