@@ -2278,6 +2278,29 @@ def _run() -> int:
     hsrc = idx.read_text(encoding="utf-8") if idx.is_file() else ""
     css = re.search(r"<style>(.*?)</style>", hsrc, re.S)
     check("index.html 有 <style> 段", css is not None, str(idx))
+
+    # ── 页面里每一个 $('#id') 都必须真有那个 id（第74轮的真事故）
+    # 事故：openChannel() 里写 `$('#qrnote')`，而 HTML 里叫 `id="chqrnote"`。
+    # 于是微信那条「管理」点下去就是 `null.textContent` —— TypeError 在 click
+    # 回调里静默抛出，抽屉永远打不开，屏幕上**一点反应都没有**（用户原话：
+    # 「微信渠道 点击管理没反应」）。钉钉那条不走这段（它没有 login 字段），
+    # 所以症状看起来像「只有微信坏了」。
+    #
+    # 为什么只有静态查得出来：id 拼错在语法上完全合法，只有点到那一下才炸；
+    # 而 uiprobe 当时也是绿的 —— 它读的四个值全在抛点**之前**就已经设好了。
+    # 这是「门查了内容、没查过程」的典型假绿。
+    #
+    # 定义算两个来源，缺一个就会假红：
+    #   a) 静态 HTML 里的 `id="x"`；
+    #   b) JS 模板字符串里拼出来的 `id="x"`（点开才存在，但源码里它同样是一个 id）。
+    _ids_def = set(re.findall(r"""id\s*=\s*["']([A-Za-z0-9_\-]+)["']""", hsrc))
+    _ids_def |= set(re.findall(r"""getElementById\(\s*["']([A-Za-z0-9_\-]+)["']""", hsrc))
+    _ids_use = set(re.findall(r"""\$\(\s*['"]#([A-Za-z0-9_\-]+)['"]\s*\)""", hsrc))
+    _dangling = sorted(_ids_use - _ids_def)
+    check("页面里每个 $('#id') 都找得到对应元素（拼错 = 点下去静默无反应）",
+          not _dangling,
+          ("悬空：" + ", ".join(_dangling)) if _dangling
+          else f"{len(_ids_use)} 处引用全部有主")
     naked = re.sub(r"/\*.*?\*/", "", css.group(1) if css else "", flags=re.S)
     # 真源搬到 web/aw.css 了（第48轮）：宿主页与插件页引的是**同一个 URL**。
     # 所以「滚动条样式还在不在」要在 aw.css 上验，而且要多验一条「宿主页不再自己

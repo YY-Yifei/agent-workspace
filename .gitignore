@@ -17,6 +17,10 @@
 /sessions/
 # 频道运行时数据：对话 → 会话的映射（谁跟谁聊过），和 sessions/ 同类
 /channels/
+# 频道媒体仓库（channels/assets.py）：收进来的图与文件是**对方发的内容**，
+# 既不是内核，也绝不该入库 —— 一次 `git add -A` 就能把人的私图提交进公开仓库。
+# 本仓库根下这张图就是这么冒出来的（2026-12-05 08:42，来源是某个频道）。
+/assets/
 # LLM 服务把用量账本落在 cwd（`llm-usage.json`），和 config.json 一样是运行时状态
 /llm-usage.json
 # 开发/调试缓存与 `> $null` 在 Windows 上留下的字面文件

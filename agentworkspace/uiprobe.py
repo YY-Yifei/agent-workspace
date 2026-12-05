@@ -378,6 +378,20 @@ def _probe(port: int) -> dict:
             if not ready:
                 box["error"] = "30 秒内页面没画出左边栏（含设置入口）与舞台"
                 return
+            # 装一个异常收集器：这一整轮里**任何回调抛的错**都记下来。
+            # 为什么需要：openChannel() 曾因为一句 id 拼错（$('#qrnote')）抛
+            # TypeError。异常出现在事件回调里时，页面既不弹窗也不打红字 ——
+            # 人的感受就是「点了没反应」。下面每一条断言追的都是「结果对不对」，
+            # 这一条追的是「过程有没有炸」：把**症状本身**变成判据。
+            # 只挂 error / unhandledrejection，不挂资源错误（那要 capture 相位，
+            # 而这里只想抓我们自己代码里的异常）。
+            win.evaluate_js(
+                "window.__probeErrs=[];"
+                "window.addEventListener('error',function(e){"
+                "window.__probeErrs.push(String((e&&e.message)||e));});"
+                "window.addEventListener('unhandledrejection',function(e){"
+                "window.__probeErrs.push('rejection: '+String((e&&e.reason)||e));});"
+                "true")
             box["result"] = win.evaluate_js(JS_MAIN)
 
             # 坏地址：必须当场报错，且不改任何东西
@@ -452,6 +466,13 @@ def _probe(port: int) -> dict:
                 "!document.querySelector('#chqr').hidden")
             box["chWxState"] = win.evaluate_js(
                 "(document.querySelector('#chstate')||{}).textContent||''")
+            # 这一条是第74轮补的，也是当时**唯一缺的那条**：
+            # 前面四个值全在抛点之前就设好了，所以抽屉没打开它们照样是对的。
+            # 「有没有打开」必须单独问一次。
+            box["chWxOpen"] = win.evaluate_js(
+                "document.querySelector('#cmask').classList.contains('on')")
+            box["chWxNote"] = win.evaluate_js(
+                "(document.querySelector('#chqrnote')||{}).textContent||''")
             win.evaluate_js("document.querySelector('#chcancel').click()")
             box["chClosed"] = win.evaluate_js(
                 "!document.querySelector('#cmask').classList.contains('on')")
@@ -473,6 +494,9 @@ def _probe(port: int) -> dict:
             # 对话闸门：面板关掉之后再跑（遮罩开着时不该假装点得到东西）
             win.evaluate_js("window.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape'}))")
             box["gate"] = win.evaluate_js(JS_GATE)
+            # 收尾：这一轮点下来，有没有哪个回调抛过错？
+            box["jsErrors"] = win.evaluate_js(
+                "JSON.stringify(window.__probeErrs||[])")
         except Exception as exc:
             box["error"] = f"{type(exc).__name__}: {exc}"
         finally:
@@ -498,9 +522,12 @@ def _judge(r: dict, box: dict, disk: dict, api: dict) -> list[dict]:
     try:
         secvals = json.loads(box.get("chSecretVals") or "[]")
         qrr = json.loads(box.get("qrRoute") or "{}")
+        # 读不出来 = 收集器没装上（或这一轮没跑到收尾）→ 不算过，不给假绿
+        jserrs = json.loads(box.get("jsErrors") or "null")
     except ValueError:
         secvals = None
         qrr = {}
+        jserrs = None
     return [
         {"name": "有页面的程序是两栏，中缝有抓手",
          "ok": bool(r.get("hasPane") and r.get("hasGutter"))},
@@ -633,6 +660,13 @@ def _judge(r: dict, box: dict, disk: dict, api: dict) -> list[dict]:
          "ok": str(box.get("chWxBtn")).strip() in ("扫码绑定", "重新扫码")
                and box.get("chWxQrShown") is True,
          "detail": f"{box.get('chWxBtn')!r} / qr={box.get('chWxQrShown')}"},
+        {"name": "点微信「管理」→ 抽屉真的打开（同一处曾因一句 id 拼错静默不弹）",
+         "ok": box.get("chWxOpen") is True, "detail": str(box.get("chWxOpen"))},
+        {"name": "微信那页的说明字真写进去了（扫码提示，不是空行）",
+         "ok": "再点一次" in str(box.get("chWxNote")),
+         "detail": str(box.get("chWxNote"))[:80]},
+        {"name": "整轮点下来没有一次回调抛异常（有 = 人看到的就是「点了没反应」）",
+         "ok": jserrs == [], "detail": str(box.get("jsErrors"))[:300]},
         {"name": "取消能关掉抽屉，设置面板还在（回到上一层，不是整页塌掉）",
          "ok": box.get("chClosed") is True and box.get("maskStillOpen") is True},
         {"name": "二维码那条路由真打一次不崩（没码时 404 + 一句人话，不是 500）",

@@ -2272,7 +2272,7 @@ function openChannel(name) {
   $('#chqr').hidden = !isLogin;
   if (isLogin) {
     $('#chlogin').textContent = st.bound ? '重新扫码' : '扫码绑定';
-    $('#qrnote').textContent = st.bound
+    $('#chqrnote').textContent = st.bound
       ? '已经绑过了。要换号就重新扫一次。'
       : '点上面的按钮，用微信扫一扫。码过期了再点一次就行。';
     /* 二维码是**一张真图**：服务端回 image/png，这里只负责带上时间戳破缓存
