@@ -43,8 +43,15 @@ CHANNELS: dict[str, dict] = {
         "fields": {
             "client_id": {"label": "Client ID（AppKey）", "secret": False},
             "client_secret": {"label": "Client Secret（AppSecret）", "secret": True},
+            "card_template_id": {"label": "卡片模版 ID（card 模式必填）", "secret": False},
         },
         "required": ("client_id", "client_secret"),
+        # **选了 card 模式就多一条必填**（``requires_when``）：模版 ID 空着不是
+        # 「退回文字」，是「发不出去」—— 所以它算「还没配齐」，频道不起。
+        "requires_when": {"card_mode": ("card_template_id",)},
+        # 布尔开关（与字段表分开：它们没有「取值」，只有开/关）。
+        "switches": ("enabled", "at_only", "card_mode"),
+        "supports_card": True,
         "login": False,
         "room_note": "群里 @ 它才回（钉钉报文的 isInAtList 就是这条判据）。",
     },
@@ -53,6 +60,7 @@ CHANNELS: dict[str, dict] = {
         "doc": "https://ilinkai.weixin.qq.com/",
         "fields": {},
         "required": (),
+        "switches": ("enabled", "at_only"),
         "login": True,
         "room_note": "微信这边平台不给我们「谁 @ 了机器人」这个字段，"
                      "所以群里的消息收到就回；不想它插话就把它移出那个群。",
@@ -97,7 +105,7 @@ def normalize(name: str, raw) -> dict:
         if len(text) > 512:
             raise BadChannel(f"{field['label']}太长了（{len(text)} 字符）")
         out[key] = text
-    for key in ("enabled", "at_only"):
+    for key in spec.get("switches", ("enabled", "at_only")):
         if key in raw:
             out[key] = bool(raw.get(key))
     if "pid" in raw:
@@ -170,6 +178,10 @@ def save(root: Path, name: str, raw) -> dict:
     if "enabled" not in merged:
         merged["enabled"] = False
     merged.setdefault("at_only", DEFAULT_AT_ONLY)
+    # 其余开关（card_mode 之类）默认**关** —— 新能力不改变老用户看到的东西。
+    for key in spec.get("switches", ()):
+        if key not in ("enabled", "at_only"):
+            merged.setdefault(key, False)
     merged.setdefault("pid", DEFAULT_PID)
     channels[name] = merged
     cfg["channels"] = channels
@@ -198,6 +210,13 @@ def missing(name: str, one: dict) -> list[str]:
     for key in spec["required"]:
         if not str(one.get(key) or "").strip():
             out.append(spec["fields"][key]["label"])
+    # 条件必填：某个开关打开时才要求的字段（钉钉的 card 模式 → 模版 ID）。
+    for switch, keys in (spec.get("requires_when") or {}).items():
+        if not one.get(switch):
+            continue
+        for key in keys:
+            if not str(one.get(key) or "").strip():
+                out.append(spec["fields"][key]["label"])
     return out
 
 
@@ -209,6 +228,11 @@ def configured(name: str, one: dict) -> bool:
 def has_login(name: str) -> bool:
     """这个频道是不是「靠扫码建立信任」的那一类。"""
     return bool(_spec(name).get("login"))
+
+
+def supports_card(name: str) -> bool:
+    """这个频道有没有「卡片回话」这条路（钉钉有，个人微信没有）。"""
+    return bool(_spec(name).get("supports_card"))
 
 
 def public_one(name: str, one: dict) -> dict:
@@ -236,6 +260,8 @@ def public_one(name: str, one: dict) -> dict:
         "has": has,
         "enabled": bool(one.get("enabled")),
         "at_only": bool(one.get("at_only", DEFAULT_AT_ONLY)),
+        "supports_card": bool(spec.get("supports_card")),
+        "card_mode": bool(one.get("card_mode")) if spec.get("supports_card") else False,
         "pid": str(one.get("pid") or DEFAULT_PID),
         "configured": configured(name, one),
         "missing": missing(name, one),

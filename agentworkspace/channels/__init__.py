@@ -255,6 +255,10 @@ class Manager:
                 "title": config.CHANNELS[name]["label"],
                 "enabled": bool(one.get("enabled")),
                 "at_only": bool(one.get("at_only", config.DEFAULT_AT_ONLY)),
+                # 卡片那两格：**支持的频道才有**（微信没有卡片这条路）。
+                "supports_card": config.supports_card(name),
+                "card_mode": bool(one.get("card_mode")) if config.supports_card(name)
+                else False,
                 "pid": str(one.get("pid") or config.DEFAULT_PID),
                 "configured": config.configured(name, one),
                 "missing": config.missing(name, one),

@@ -20,9 +20,18 @@
 去开放平台把它换成一次性的 ``downloadUrl``，再 GET 那个地址。这一跳比微信多一步，
 也是「没有 robotCode 就一张图都收不到」的原因。
 
-**发不了**（如实写在这里）：Stream 的回话只有 ``sessionWebhook`` 那一条 HTTP，
-它只收 ``msgtype: text``。所以这条频道**只发文字** —— 小助理在正文里点名的附件
-会在回答后面留一句「没有发送」，而不是让对面等一张永远不来的图。
+**回话有两种形态**（``card_mode`` 决定，默认文字）：
+
+  * 文字 —— ``sessionWebhook`` + ``msgtype: text``，按 4000 字分条。钉钉这条通道
+    把 markdown 当**源码**显示（``**强调**``、``###`` 原样露出来），长回答不好看；
+  * 卡片 —— **card 模式**：走钉钉卡片开放平台（``card_1.0`` 的
+    ``/v1.0/card/instances/createAndDeliver``），正文整段绑到模版变量 ``content``，
+    卡片宽度默认**自适应**。它要多填一样东西：**卡片模版 ID**（模版在钉钉卡片
+    平台建，货架上有现成的「AI 卡片」）。card 模式没填模版 ID ≠ 没配置好 ——
+    是**发不出去**，所以那条频道直接算「还没配齐」，不静默退回文字。
+
+**附件仍然发不了**（如实写在这里）：两样回话形态都只收文字/卡片。小助理在正文里
+点名的附件会在回答后面留一句「没有发送」，而不是让对面等一张永远不来的图。
 
 **@ 才回**：群里 ``isInAtList`` 就是那条判据。**没有这个字段就不算 @** ——
 宁可少回一句，也不在群里刷屏。
@@ -33,6 +42,7 @@ from __future__ import annotations
 import json
 import queue
 import re
+import secrets
 import socket
 import threading
 import time
@@ -60,6 +70,15 @@ BOT_TOPIC = "/v1.0/im/bot/messages/get"
 
 # 单条回复的字符上限：钉钉一条消息装不下太长的文本，超了要分条发。
 TEXT_CHUNK = 4000
+
+#: card 模式：卡片开放平台的「创建 + 投放一步到位」接口（``card_1.0``）。
+#: 形状照 SDK 的 ``CreateAndDeliverRequest``：``cardTemplateId`` / ``outTrackId`` /
+#: ``cardData.cardParamMap`` / ``openSpaceId`` / 两个 *DeliverModel。
+CARD_API = f"{OPEN_API}/v1.0/card/instances/createAndDeliver"
+#: 卡片模版里的变量名 —— **拍板：content**（正文整段绑到它上面）。
+CARD_KEY = "content"
+#: 卡片宽度**默认自适应**：模版里的 ``config`` 变量（``{"autoLayout": true}``）。
+CARD_ADAPTIVE = True
 # 群聊文本里 `@机器人` 的前缀（可能连着好几个）。
 _AT_PREFIX = re.compile(r"^\s*@[^\s@]+\s*")
 
@@ -217,6 +236,9 @@ def parse_callback(data: Dict[str, Any], *, require_mention: bool = True
         "text": text,
         "kind": kind,
         "peer_id": str(data.get("conversationId") or sender),
+        # 卡片要的那两样：群聊投到 openConversationId，单聊投到发送者 userId。
+        # 它们是**平台给的事实**，与 peer_id 各有各的用处（peer_id 认会话，它们认卡片空间）。
+        "conversation_id": str(data.get("conversationId") or ""),
         "display": str(data.get("conversationTitle") or data.get("senderNick") or sender),
         "user_id": sender,
         "msg_id": str(data.get("msgId") or ""),
@@ -228,6 +250,62 @@ def parse_callback(data: Dict[str, Any], *, require_mention: bool = True
 def webhook_body(text: str) -> Dict[str, Any]:
     """回话的 body：钉钉认的就是这个形状（``msgtype: text``）。"""
     return {"msgtype": "text", "text": {"content": str(text or "")}}
+
+
+def card_space_id(kind: str, conversation_id: str, user_id: str) -> str:
+    """卡片投到哪个「开放空间」—— 群聊 ``IM_GROUP.<openConversationId>``，
+    单聊 ``IM_ROBOT.<userId>``。
+
+    两样都没有就返回空串（调用方据此说「投不了」而不是发一份空 body）。**纯函数**：
+    「哪种会话用什么前缀」这条判据能被门直接钉住，不用起连接。
+    """
+    if str(kind or "") == "room":
+        conv = str(conversation_id or "").strip()
+        return f"dtv1.card//IM_GROUP.{conv}" if conv else ""
+    user = str(user_id or "").strip()
+    return f"dtv1.card//IM_ROBOT.{user}" if user else ""
+
+
+def card_track_id(stamp_ms: int, nonce: str) -> str:
+    """卡片的 ``outTrackId``：**我们自己起的名字**，每次投放都必须不同。
+
+    同一个 outTrackId 投两次 = 改那张卡（钉钉按它认卡片实例），所以两段正文要是
+    撞了名字，后一段会把前一段盖掉。它同时也是将来做「流式更新」时的唯一把手。
+    """
+    return f"aw{int(stamp_ms)}{str(nonce or '')}"
+
+
+def card_body(text: str, *, template_id: str, track_id: str, space_id: str,
+              robot_code: str, group: bool, adaptive: bool = CARD_ADAPTIVE,
+              key: str = CARD_KEY) -> Dict[str, Any]:
+    """一次 ``createAndDeliver`` 的请求体 —— **纯函数**，形状直接被门钉住。
+
+    三件拍板的事：
+      * 正文整段绑到模版变量 ``content``（``cardData.cardParamMap[key]``）；
+      * 宽度默认**自适应**（``config`` 变量里的 ``autoLayout``）；
+      * 模版 ID 由人填 —— 空值这里不兜，调用方先拒（静默退回文字会让人以为 card 生效了）。
+
+    两种「空间模型」都带上（支持转发）：创建实例时还不知道它会落到哪种会话里。
+    单聊的 ``imRobotOpenDeliverModel`` **不带 spaceType** —— 与跑通过的那份参考实现
+    一致；多填一个没验证过的枚举值，是拿「能不能发出去」赌一个猜测。
+    """
+    params: Dict[str, str] = {str(key): str(text or "")}
+    if adaptive:
+        params["config"] = json.dumps({"autoLayout": True}, separators=(",", ":"))
+    body: Dict[str, Any] = {
+        "cardTemplateId": str(template_id or ""),
+        "outTrackId": str(track_id or ""),
+        "cardData": {"cardParamMap": params},
+        "openSpaceId": str(space_id or ""),
+        "imGroupOpenSpaceModel": {"supportForward": True},
+        "imRobotOpenSpaceModel": {"supportForward": True},
+        "userIdType": 1,
+    }
+    if group:
+        body["imGroupOpenDeliverModel"] = {"robotCode": str(robot_code or "")}
+    else:
+        body["imRobotOpenDeliverModel"] = {"robotCode": str(robot_code or "")}
+    return body
 
 
 def parse_frame(frame: Dict[str, Any]) -> Optional[str]:
@@ -272,6 +350,20 @@ class DingTalk(Channel):
     def ready(self) -> bool:
         """能不能开始连 —— **只看这两项**（用户拍板的）。"""
         return bool(self.client_id and self.client_secret)
+
+    @property
+    def card_mode(self) -> bool:
+        """回话用卡片还是文字。默认文字 —— **额外支持**，不改老用户看到的东西。"""
+        return self.option_bool("card_mode", False)
+
+    @property
+    def card_template_id(self) -> str:
+        """卡片模版 ID（人在设置页填）。
+
+        card 模式下空着就**发不出去**：调用方 ``send_card`` 会明确拒绝并说明原因，
+        而不是悄悄退回文字 —— 那样人只会以为卡片不好用。
+        """
+        return self.option("card_template_id", "").strip()
 
     # -- 连接 -----------------------------------------------------------
     def open_connection(self) -> Dict[str, Any]:
@@ -565,10 +657,79 @@ class DingTalk(Channel):
 
     # -- 发 -------------------------------------------------------------
     def send_text(self, msg: Dict[str, Any], text: str) -> tuple[bool, Dict[str, Any]]:
-        """用 ``sessionWebhook`` 回那个会话。**明确没送到时回 False**。
+        """回那个会话：**card 模式走卡片，其余走文字**（额外支持，不是替换）。
 
-        「没送到」包括：没有 sessionWebhook、webhook 过期（42001 / 400）、非 2xx。
-        空文本不算失败（本来就没有要发的东西）。
+        卡片这条路失败时**退回文字**，并在正文前面说一句为什么：一句话因为
+        「卡片没发出去」而整条丢掉，比一句朴素的白底黑字糟得多。原因同时进日志
+        （``self.log.warning``）与 ``info["card_error"]``。
+        """
+        body = str(text or "").strip()
+        if not body:
+            return True, {"skipped": "没有内容可发"}
+        if not self.card_mode:
+            return self._send_plain(msg, body)
+        ok, info = self.send_card(msg, body)
+        if ok:
+            return True, info
+        # 已经用卡片送出去的那一段不能再发一次（会重复），只退剩下的那部分。
+        done = int(info.get("sent") or 0)
+        rest = body[done:]
+        why = str(info.get("error") or "卡片没发出去")
+        self.log.warning("卡片没发出去（%s），已送 %d 字，退回文字", why, done)
+        if not rest:
+            return False, {**info, "error": why}
+        ok, info2 = self._send_plain(msg, f"（{why}，已改用文字）\n\n{rest}")
+        # 卡片为什么没发出去，跟着这一条一起落进 channel.sent 的 detail ——
+        # 界面上那句话只说「已改用文字」，查原因得能查到。
+        return ok, {**info2, "card_error": why}
+
+    def send_card(self, msg: Dict[str, Any], text: str) -> tuple[bool, Dict[str, Any]]:
+        """用 AI 卡片回那个会话 → ``(送到没送到, 细节)``。
+
+        card 模式的四条规矩：模版 ID 必须有；正文绑 ``content``；宽度默认自适应；
+        会话 id 从报文里取（群聊 ``openConversationId`` / 单聊发送者 ``userId``）。
+
+        失败时 ``info["sent"]`` 是**已经以卡片送出去的字数** —— 上层据此只把剩下的
+        退回文字，不重复。
+        """
+        template = self.card_template_id
+        if not template:
+            return False, {"error": "card 模式要求填模版 ID", "sent": 0}
+        group = str((msg or {}).get("kind") or "") == "room"
+        space = card_space_id(str((msg or {}).get("kind") or ""),
+                              str((msg or {}).get("conversation_id") or ""),
+                              str((msg or {}).get("user_id") or ""))
+        if not space:
+            return False, {"sent": 0,
+                           "error": "card 模式缺会话 id，报文里没有 conversationId / 发送者 id"}
+        try:
+            token = self.access_token()
+        except Exception as exc:                   # noqa: BLE001 - 换不到就是发不出去
+            self.log.warning("换 accessToken 失败：%s", exc)
+            return False, {"sent": 0, "error": "卡片换不到 accessToken"}
+        body = str(text or "")
+        info: Dict[str, Any] = {}
+        for start in range(0, len(body), TEXT_CHUNK):
+            chunk = body[start:start + TEXT_CHUNK]
+            payload = card_body(
+                chunk, template_id=template,
+                track_id=card_track_id(int(time.time() * 1000), secrets.token_hex(4)),
+                space_id=space, robot_code=self.robot_code, group=group)
+            status, raw = post_json_status(
+                CARD_API, payload,
+                headers={"x-acs-dingtalk-access-token": token})
+            info = {"http": status, "body": raw[:500], "sent": start}
+            if status in (200, 201, 204):
+                info["sent"] = start + len(chunk)
+                continue
+            return False, {**info, "error": f"卡片投放失败 HTTP {status}"}
+        return True, info
+
+    def _send_plain(self, msg: Dict[str, Any], text: str) -> tuple[bool, Dict[str, Any]]:
+        """老路：``sessionWebhook`` + ``msgtype: text``，按 4000 字分条。
+
+        「没送到」包括：没有 sessionWebhook、webhook 过期（HTTP 400 / 410，正文里
+        通常带 errcode 310000）、非 2xx。空文本不算失败（本来就没有要发的东西）。
         """
         webhook = str((msg or {}).get("reply_token") or "")
         if not webhook:

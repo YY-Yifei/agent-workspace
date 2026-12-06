@@ -533,7 +533,8 @@ POST /api/channels/{dingtalk|wecom}/callback   平台推消息进来
 ### 14.3 只有一处做不到：钉钉发附件
 
 Stream 的回话只有 `sessionWebhook` 那一条 HTTP，它只收 `msgtype: text`。所以钉钉
-**只发文字**：`send_media()` 回 `False` 并写明原因，设置页也写着这句话。要把文件送出
+**只发文字**：`send_media()` 回 `False` 并写明原因，设置页也写着这句话。
+（第76轮加了 card 模式：**回话**可以是卡片，**附件**照样发不了 —— 见 §15。）要把文件送出
 去得走开放平台的发消息接口（`robotCode` + accessToken + 先上传媒体拿 mediaId）——
 那是另一条路，**没有真凭据我验不了**，所以这一版不写。
 
@@ -552,3 +553,63 @@ Stream 的回话只有 `sessionWebhook` 那一条 HTTP，它只收 `msgtype: tex
 - 落盘：同内容只存一份、`../../` 跑不出 `assets/`、后缀按字节定、目录满了说清怎么腾；
 - Manager 端到端（假频道）：**正文在前、附件在后**；指向工作区外的引用**不发**，且
   正文里明说没发。
+## 15. 第76轮：钉钉「卡片模式」—— md 展示不友好时换一条路
+
+用户原话：「现在钉钉的连接方式 md 展示不友好，需要额外支持 card 模式，默认自适应宽度，
+变量绑 content，card 模式要求填模版 id」。
+
+「展示不友好」是真的：钉钉这条通道把 markdown 当**源码**显示，`**强调**`、`###`、表格
+原样露在屏幕上，长回答很难看。这一轮**不替换**文字那条路（老用户看到的东西一个字节都不
+变），而是**多加一条**：设置 → 频道 → 钉钉 → 抽屉里的「用卡片回话」。
+
+### 四条要求，各自落在哪
+
+| 要求 | 落地 |
+| --- | --- |
+| 额外支持（不是替换） | `card_mode` 开关，默认 **关**；关着就还是 `sessionWebhook` + `msgtype: text` |
+| 默认自适应宽度 | `cardData.cardParamMap["config"] = '{"autoLayout":true}'`（`CARD_ADAPTIVE = True`） |
+| 变量绑 content | `CARD_KEY = "content"` → `cardParamMap["content"] = 正文` |
+| card 模式要求填模版 ID | `config.CHANNELS["dingtalk"]["requires_when"]`：开关开着而模版 ID 空 → **还没配齐**，频道压根不起；`send_card()` 也明确拒绝（一个请求都不发） |
+
+### 报文长什么样（没猜）
+
+`POST https://api.dingtalk.com/v1.0/card/instances/createAndDeliver`，头
+`x-acs-dingtalk-access-token`（**不是** Stream 的 ticket）：
+
+```json
+{"cardTemplateId": "…", "outTrackId": "aw1764…",
+ "cardData": {"cardParamMap": {"content": "正文", "config": "{\"autoLayout\":true}"}},
+ "openSpaceId": "dtv1.card//IM_GROUP.<openConversationId>",
+ "imGroupOpenSpaceModel": {"supportForward": true},
+ "imRobotOpenSpaceModel": {"supportForward": true},
+ "imGroupOpenDeliverModel": {"robotCode": "ding…"}, "userIdType": 1}
+```
+
+单聊把最后那条换成 `imRobotOpenDeliverModel`，`openSpaceId` 换成
+`dtv1.card//IM_ROBOT.<userId>`。形状照 QwenPaw 的实现写，再从 PyPI 下
+`alibabacloud_dingtalk` 2.2.67 的 `card_1_0/client.py` + `models.py` **逐字段核对**过
+（body 键名 / 路径 / 群聊单聊各要哪一块）。
+
+两处**刻意不填**：`callbackType`（这张卡没有交互按钮；填了就得处理卡片回调，而我们这条
+Stream 只订阅机器人消息，回调会被 `parse_frame` 判成 ignore、连 ack 都不发 → 平台反复
+重投）、`spaceType`（参考实现没填，多填一个没验过的枚举值是拿「能不能发出去」赌猜测）。
+
+### 卡片发不出去怎么办
+
+**退回文字**，并在正文前说一句为什么；已经用卡片送出去的那段不重发（`info["sent"]` 记
+字数）。一句话因为「卡片没发出去」整条丢掉，比一句朴素的白底黑字糟得多。
+
+### 门
+
+`selftest [14d]/3b` 19 条：条件必填（开关开而模版空 → 未配齐；文字模式不受影响）、投放
+空间两种前缀、`content` 绑定、`autoLayout` 且**可关**、群聊/单聊各带哪块 deliver model、
+`outTrackId` 每次不同、**真发一次**（只换掉网络层：URL 是卡片接口、头里有 token、报文就是
+`card_body` 那一份）、无模版时**一个请求都不发**、卡片 400 → 退回文字且 `msgtype` 仍是 text。
+
+`uiprobe` 两条（真页面）：钉钉抽屉里那个开关**看得见且默认不勾**；微信抽屉里**整个 label
+藏起来**（藏 input 会在抽屉里留一行空白，人以为界面坏了）。
+
+### 还是做不到的
+
+附件（图片 / 文件）依旧发不回来 —— 卡片装文字，装不了我们手上这份字节流。`send_media()`
+照旧回 `False` 并说明原因。要做就得走「上传媒体拿 mediaId → 发消息接口」那条完全不同的路。

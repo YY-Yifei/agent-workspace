@@ -102,18 +102,24 @@ def post_json(url: str, payload: Optional[Dict[str, Any]] = None, **kwargs: Any)
 
 
 def post_json_status(url: str, payload: Optional[Dict[str, Any]] = None,
-                     *, timeout: float = 15.0) -> tuple[int, str]:
+                     *, timeout: float = 15.0,
+                     headers: Optional[Dict[str, str]] = None) -> tuple[int, str]:
     """POST 一个 JSON，返回 `(状态码, 正文)` —— **非 2xx 不抛**。
 
-    钉钉的 `sessionWebhook` 用状态码表达业务结果（42001 = 过期），所以这条路
-    必须能把「失败」当返回值交回来。连接层失败仍然返回 `(0, 原因)`：调用方
-    判 `status == 200` 就够了，不需要区分「连不上」和「被拒」。
+    钉钉的 `sessionWebhook` 用状态码表达业务结果（过期 = 400 / 410，正文里通常带
+    errcode 310000），所以这条路必须能把「失败」当返回值交回来。连接层失败仍然
+    返回 `(0, 原因)`：调用方判 `status == 200` 就够了，不需要区分「连不上」和「被拒」。
+
+    ``headers`` 是给开放平台那几条接口倒的：卡片接口认
+    ``x-acs-dingtalk-access-token``，而不是 URL 上的 ticket。
     """
     body = json.dumps(payload or {}, ensure_ascii=False).encode("utf-8")
-    req = urllib.request.Request(
-        url, data=body, method="POST",
-        headers={"Content-Type": "application/json", "Accept": "application/json",
-                 "User-Agent": USER_AGENT})
+    hdrs: Dict[str, str] = {"Content-Type": "application/json",
+                            "Accept": "application/json",
+                            "User-Agent": USER_AGENT}
+    if headers:
+        hdrs.update(headers)
+    req = urllib.request.Request(url, data=body, method="POST", headers=hdrs)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return getattr(resp, "status", 200), resp.read().decode("utf-8", "replace")

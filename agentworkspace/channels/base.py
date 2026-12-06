@@ -12,6 +12,8 @@ dict 少一层转换，也少一处「字段名对不上」的机会 —— 这�
     display     人看的名字（昵称 / 群名）—— **只用于标题，不参与任何判断**
     msg_id      平台的消息 id（去重靠它）
     reply_token 回这个对话要带的东西（钉钉 sessionWebhook / 微信 context_token）
+    conversation_id 平台给的会话 id（钉钉卡片要拿它算投放空间；没有就是空串）
+    user_id     发消息那个人在平台上的 id（钉钉卡片单聊投到他名下）
     raw         平台原始报文（排查用，原样不动）
 
 ``reply_token`` 的名字是刻意的：它**不是**「会话 id」，而是一张**一次性回信凭证** ——

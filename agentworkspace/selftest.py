@@ -1122,9 +1122,10 @@ def _run() -> int:
 
     # ---- 1) 配置：钉钉两项、微信零项
     _ch_dt = _ccfg.CHANNELS["dingtalk"]
-    check("钉钉只有 Client ID + Secret 两项（Stream 不需要回调地址 / Token / AES Key）",
-          sorted(_ch_dt["fields"]) == ["client_id", "client_secret"]
-          and sorted(_ch_dt["required"]) == ["client_id", "client_secret"],
+    check("钉钉的必填只有 Client ID + Secret（Stream 不需要回调地址 / Token / AES Key）",
+          sorted(_ch_dt["required"]) == ["client_id", "client_secret"]
+          and sorted(_ch_dt["fields"]) == ["card_template_id", "client_id",
+                                           "client_secret"],
           str(sorted(_ch_dt["fields"])))
     check("微信一个字段都没有，login 位为真（绑定靠扫码，不靠填表）",
           _ccfg.CHANNELS["wechat"]["fields"] == {}
@@ -1282,6 +1283,145 @@ def _run() -> int:
               _cdt.parse_callback({"msgId": "m3", "msgtype": "text",
                                    "text": {"content": "hi"},
                                    "senderStaffId": "u1"})["kind"] == "user", "")
+
+        # ---- 3b) 钉钉 card 模式：模版 ID 必填、变量绑 content、宽度自适应
+        #
+        # 「md 展示不友好」是用户的原话：钉钉把 markdown 当**源码**显示（``**x**``
+        # 原样露出来）。card 模式是**额外支持**（默认仍是文字），所以这里每一条
+        # 都是「开关打开时才成立」的判据。
+        check("钉钉字段表里多了「卡片模版 ID」，但它不是无条件必填",
+              "card_template_id" in _ch_dt["fields"]
+              and "card_template_id" not in _ch_dt["required"],
+              str(sorted(_ch_dt["fields"])))
+        _ch_cardcfg = {"client_id": "c", "client_secret": "s", "card_mode": True}
+        check("选了 card 模式却没填模版 ID → 「还没配齐」，且点得出那一项",
+              not _ccfg.configured("dingtalk", _ch_cardcfg)
+              and any("模版" in x for x in _ccfg.missing("dingtalk", _ch_cardcfg)),
+              str(_ccfg.missing("dingtalk", _ch_cardcfg)))
+        check("文字模式不因模版 ID 空着而算未配齐；card 模式填了就算配齐",
+              _ccfg.configured("dingtalk", {"client_id": "c", "client_secret": "s"})
+              and _ccfg.configured("dingtalk", {**_ch_cardcfg,
+                                                "card_template_id": "tpl"}), "")
+        check("微信没有卡片这条路（界面不该给它摆那个开关）",
+              _ccfg.supports_card("dingtalk") and not _ccfg.supports_card("wechat"), "")
+        check("card_mode 默认关（「额外支持」不改变老用户看到的东西）",
+              _ccfg.public_one("dingtalk", {}).get("card_mode") is False
+              and _ccfg.public_one("dingtalk", {}).get("supports_card") is True, "")
+
+        _ch_sp_group = _cdt.card_space_id("room", "conv1", "u1")
+        _ch_sp_user = _cdt.card_space_id("user", "conv1", "u1")
+        check("卡片投放空间：群聊认 openConversationId，单聊认发送者 userId",
+              _ch_sp_group == "dtv1.card//IM_GROUP.conv1"
+              and _ch_sp_user == "dtv1.card//IM_ROBOT.u1",
+              f"{_ch_sp_group} / {_ch_sp_user}")
+        check("缺会话 id 就说投不了（空串 —— 不发一份注定失败的 body）",
+              _cdt.card_space_id("room", "", "u1") == ""
+              and _cdt.card_space_id("user", "conv1", "") == "", "")
+
+        _ch_cb = _cdt.card_body("正文", template_id="tpl1", track_id="trk1",
+                                space_id=_ch_sp_group, robot_code="dingbot1",
+                                group=True)
+        _ch_cbp = (_ch_cb.get("cardData") or {}).get("cardParamMap") or {}
+        check("卡片：正文整段绑到模版变量 content 上（拍板的那个变量名）",
+              _ch_cbp.get("content") == "正文", str(_ch_cbp))
+        check("卡片：宽度默认自适应（config 变量里的 autoLayout）",
+              json.loads(_ch_cbp.get("config") or "{}") == {"autoLayout": True},
+              str(_ch_cbp.get("config")))
+        check("卡片：模版 ID / outTrackId / 投放空间都在报文里",
+              _ch_cb.get("cardTemplateId") == "tpl1"
+              and _ch_cb.get("outTrackId") == "trk1"
+              and _ch_cb.get("openSpaceId") == _ch_sp_group, str(_ch_cb)[:300])
+        check("卡片：群聊走 imGroupOpenDeliverModel + robotCode（少这个投不进群）",
+              _ch_cb.get("imGroupOpenDeliverModel") == {"robotCode": "dingbot1"}
+              and "imRobotOpenDeliverModel" not in _ch_cb, str(_ch_cb)[:300])
+        _ch_cb2 = _cdt.card_body("正文", template_id="tpl1", track_id="trk2",
+                                 space_id=_ch_sp_user, robot_code="dingbot1",
+                                 group=False)
+        check("卡片：单聊走 imRobotOpenDeliverModel + robotCode",
+              _ch_cb2.get("imRobotOpenDeliverModel") == {"robotCode": "dingbot1"}
+              and "imGroupOpenDeliverModel" not in _ch_cb2, str(_ch_cb2)[:300])
+        _ch_cb3 = _cdt.card_body("x", template_id="t", track_id="k", space_id="s",
+                                 robot_code="r", group=True, adaptive=False)
+        check("自适应是可关的（默认开，但不是写死）",
+              "config" not in (((_ch_cb3.get("cardData") or {})
+                                .get("cardParamMap")) or {}), str(_ch_cb3)[:200])
+        check("outTrackId 每次不同（撞名 = 后一张卡把前一张盖掉）",
+              _cdt.card_track_id(1, "aa") != _cdt.card_track_id(1, "bb")
+              and _cdt.card_track_id(1, "aa") != _cdt.card_track_id(2, "aa"), "")
+
+        # 真发一次：**只把网络那一层换掉**，报文与判据全是真的。
+        _ch_calls = []
+        _ch_real_post = _cdt.post_json_status
+
+        def _ch_fake_post(url, payload=None, **kw):
+            _ch_calls.append((url, payload, kw.get("headers") or {}))
+            if url == _cdt.CARD_API:
+                return 200, "{}"
+            return 200, ""
+
+        _ch_cardch = _cdt.DingTalk("dingtalk",
+                                   {"client_id": "cid", "client_secret": "sec",
+                                    "card_mode": True, "card_template_id": "tpl9",
+                                    "robot_code": "dingbot9"})
+        _ch_cardch.access_token = lambda: "TOKEN-1"
+        _ch_cmsg = {"kind": "room", "conversation_id": "conv9", "user_id": "u9",
+                    "reply_token": "https://hook/x", "peer_id": "conv9"}
+        try:
+            _cdt.post_json_status = _ch_fake_post
+            _ch_cok, _ch_cinfo = _ch_cardch.send_text(_ch_cmsg, "卡片正文")
+        finally:
+            _cdt.post_json_status = _ch_real_post
+        _ch_cardurl = [c for c in _ch_calls if c[0] == _cdt.CARD_API]
+        check("card 模式下回话走卡片接口（不是 sessionWebhook 的 text）",
+              _ch_cok is True and len(_ch_calls) == 1 and bool(_ch_cardurl),
+              f"{_ch_cok} {str(_ch_calls)[:240]}")
+        check("卡片请求带 accessToken 头（这条接口不认 ticket）",
+              bool(_ch_cardurl)
+              and _ch_cardurl[0][2].get("x-acs-dingtalk-access-token") == "TOKEN-1",
+              str(_ch_cardurl[0][2] if _ch_cardurl else {})[:200])
+        _ch_cbody = (_ch_cardurl[0][1] if _ch_cardurl else {}) or {}
+        check("卡片请求就是 card_body 那一份（模版 ID 来自配置、正文进 content）",
+              _ch_cbody.get("cardTemplateId") == "tpl9"
+              and (((_ch_cbody.get("cardData") or {}).get("cardParamMap"))
+                   or {}).get("content") == "卡片正文", str(_ch_cbody)[:300])
+
+        _ch_notpl = _cdt.DingTalk("dingtalk", {"client_id": "cid",
+                                               "client_secret": "sec",
+                                               "card_mode": True})
+        _ch_calls.clear()
+        try:
+            _cdt.post_json_status = _ch_fake_post
+            _ch_nok, _ch_ninfo = _ch_notpl.send_card(_ch_cmsg, "正文")
+        finally:
+            _cdt.post_json_status = _ch_real_post
+        check("card 模式没有模版 ID → 明确拒绝，且一个请求都不发（不猜）",
+              _ch_nok is False and "模版" in str(_ch_ninfo.get("error") or "")
+              and not _ch_calls, f"{_ch_ninfo} / {len(_ch_calls)} 次请求")
+
+        # 卡片接口失败 → 退回文字：一句话不该因为「卡片没发出去」整条丢掉。
+        _ch_calls.clear()
+
+        def _ch_fail_post(url, payload=None, **kw):
+            _ch_calls.append((url, payload, kw.get("headers") or {}))
+            if url == _cdt.CARD_API:
+                return 400, '{"code":"InvalidTemplateId"}'
+            return 200, ""
+
+        try:
+            _cdt.post_json_status = _ch_fail_post
+            _ch_fok, _ch_finfo = _ch_cardch.send_text(_ch_cmsg, "卡片正文")
+        finally:
+            _cdt.post_json_status = _ch_real_post
+        _ch_hooks = [c for c in _ch_calls if c[0] != _cdt.CARD_API]
+        _ch_ftext = (((_ch_hooks[0][1] or {}).get("text") or {}).get("content")
+                     if _ch_hooks else "")
+        check("卡片发不出去 → 仍用 sessionWebhook 把话送到（且说清为什么）",
+              _ch_fok is True and bool(_ch_hooks)
+              and "卡片投放失败" in _ch_ftext and _ch_ftext.rstrip().endswith("卡片正文"),
+              f"{_ch_fok} {_ch_ftext[:120]!r}")
+        check("退回文字时正文类型仍然是 msgtype: text（不是把卡片塞进 webhook）",
+              bool(_ch_hooks) and (_ch_hooks[0][1] or {}).get("msgtype") == "text",
+              str((_ch_hooks[0][1] if _ch_hooks else {}))[:160])
 
         # ---- 4) 微信：iLink 的几处硬形状
         _ch_w1 = _cwc.parse_inbound({"message_type": 1, "from_user_id": "u1",

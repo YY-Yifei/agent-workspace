@@ -449,6 +449,13 @@ def _probe(port: int) -> dict:
                 "['client_secret','secret','token','aes_key'].indexOf(i.dataset.k)>=0;})"
                 ".map(function(i){return i.value;}))")
             box["chAtOnly"] = win.evaluate_js("document.querySelector('#chatonly').checked")
+            # 第76轮：card 模式那个开关。**只对支持卡片的频道出现** ——
+            # 「藏 input」和「藏整个 label」在源码里长得一样，只有真页面看得见差别。
+            box["chCardShown"] = win.evaluate_js(
+                "(function(){var w=document.querySelector('#chcardwrap');"
+                "return !!(w && !w.hidden);})()")
+            box["chCardChecked"] = win.evaluate_js(
+                "document.querySelector('#chcard').checked")
             # 上一版那块「回调地址」必须彻底没了 —— 它还在，就说明回调那套也还在
             box["chNoCallback"] = win.evaluate_js("!document.querySelector('#chcb')")
             box["chQrHidden"] = win.evaluate_js("document.querySelector('#chqr').hidden")
@@ -473,6 +480,9 @@ def _probe(port: int) -> dict:
                 "document.querySelector('#cmask').classList.contains('on')")
             box["chWxNote"] = win.evaluate_js(
                 "(document.querySelector('#chqrnote')||{}).textContent||''")
+            box["chWxCardHidden"] = win.evaluate_js(
+                "(function(){var w=document.querySelector('#chcardwrap');"
+                "return !!(w && w.hidden);})()")
 
             # ---- 扫码那条路**真跑一遍**（第75轮）--------------------------
             # 事故：进度「正在拿二维码…」被写进 error，前端把「error 非空」当失败，
@@ -706,16 +716,19 @@ def _judge(r: dict, box: dict, disk: dict, api: dict) -> list[dict]:
                and "/help" in str(box.get("chanHint"))
                and box.get("chanHintShown") is True,
          "detail": str(box.get("chanHint"))[:120]},
-        {"name": "设置页写着能收图、能发文件，且把「钉钉只发文字」写在明处",
+        {"name": "设置页写着能收图、能发文件，且把「钉钉发不回附件」写在明处",
          "ok": "图片" in str(box.get("chanHint"))
-               and "钉钉只发文字" in str(box.get("chanHint"))
+               and "钉钉发不回附件" in str(box.get("chanHint"))
                and box.get("chanHintShown") is True,
          "detail": str(box.get("chanHint"))[:160]},
         {"name": "点「管理」→ 抽屉真的打开（display 不是 none）",
          "ok": box.get("chOpen") is True and box.get("chDisplay") == "grid",
          "detail": f"{box.get('chOpen')} / {box.get('chDisplay')}"},
-        {"name": "钉钉那页只有两个凭据字段（Client ID + Secret，多一个都算多要）",
-         "ok": box.get("chFields") == 2, "detail": str(box.get("chFields"))},
+        {"name": "钉钉那页三个字段（两个凭据 + 卡片模版 ID）",
+         "ok": box.get("chFields") == 3, "detail": str(box.get("chFields"))},
+        {"name": "钉钉抽屉里摆着「用卡片回话」的开关，且默认不勾（额外支持，不是默认）",
+         "ok": box.get("chCardShown") is True and box.get("chCardChecked") is False,
+         "detail": f"{box.get('chCardShown')} / {box.get('chCardChecked')}"},
         {"name": "密文项在真页面里也是空的（只有一个，且是空的）",
          "ok": bool(secvals) and len(secvals) == 1
                and all(v == "" for v in secvals), "detail": str(secvals)},
@@ -727,6 +740,8 @@ def _judge(r: dict, box: dict, disk: dict, api: dict) -> list[dict]:
          "ok": box.get("chQrHidden") is True},
         {"name": "微信那一页一个输入框都没有（绑定靠扫码，不靠填表）",
          "ok": box.get("chWxFields") == 0, "detail": str(box.get("chWxFields"))},
+        {"name": "微信那页整个「卡片模式」开关都藏了（它没有卡片这条路）",
+         "ok": box.get("chWxCardHidden") is True, "detail": str(box.get("chWxCardHidden"))},
         {"name": "微信那一页有「扫码绑定」按钮和二维码的位置（真页面里看得见）",
          "ok": str(box.get("chWxBtn")).strip() in ("扫码绑定", "重新扫码")
                and box.get("chWxQrShown") is True,
