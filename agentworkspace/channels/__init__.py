@@ -540,9 +540,16 @@ class Manager:
                     self._reply(ticket, data)
             for dead in self.bus.expire():
                 msg = dead.extra.get("msg") or {}
-                if msg:
-                    self.send_back(dead.extra.get("channel") or "", msg,
-                                   f"这一句没等到结果（{dead.error}）。要不要再问一次？")
+                if not msg:
+                    continue
+                name = dead.extra.get("channel") or ""
+                # **状态位先说话**（第81轮用户拍板）：卡片正在转，就让那张卡自己
+                # 结束（收尾 + isError），不再往对话里塞一句「没等到结果，要不要
+                # 再问一次」。只有**没有状态位**的地方才退回一句话 —— 那里不发，
+                # 人就永远不知道这一句怎么了。
+                said = self.send_status(name, msg, error=True)
+                if not said.get("ok"):
+                    self.send_back(name, msg, f"这一句没有回来：{dead.error}。")
 
     def _reply(self, ticket, data: dict) -> None:
         """结算一张票：先发文字，再发它点名的文件。
@@ -613,6 +620,34 @@ class Manager:
             return {"ok": False, "detail": {"error": f"{type(exc).__name__}: {exc}"}}
         if not ok and not str(info.get("skipped") or ""):
             self.log.warning("处理中没投出去（%s）：%s", name, info)
+        return {"ok": bool(ok), "detail": info}
+
+    def send_status(self, name: str, msg: dict, *, error: bool = True) -> dict:
+        """在频道自己的**状态位**上收尾（AI 卡片）—— **不另发一条消息**。
+
+        第81轮用户拍板：超时那句话术不要了，「因为卡片已经有状态了」。判据是
+        「有没有状态位」：有（卡片正在转）就让卡自己结束；没有（文字模式 / 微信 /
+        占位卡没投出去）才退回一句话 —— 那种地方不发，人就永远等不到任何回应。
+
+        失败**不改频道状态**：一次卡片收尾被拒不是连接故障，与 ``progress`` 同理。
+        ``skipped`` 也不算失败（那只是「这条频道没有状态位」）。
+        """
+        ch = self.chans.get(name)
+        if ch is None:
+            return {"ok": False, "message": f"这个频道没在跑：{name}"}
+        try:
+            ok, info = ch.send_status(msg, error=error)
+        except Exception as exc:           # noqa: BLE001 - 不许冒到对账线程外
+            ok, info = False, {"error": f"{type(exc).__name__}: {exc}"}
+        if not ok and not str(info.get("skipped") or ""):
+            self.log.warning("状态没在卡片上收掉（%s）：%s", name, info)
+        try:
+            self.rt.publish("channel.sent", source="system",
+                            data={"channel": name, "ok": bool(ok),
+                                  "state": "error" if error else "settled",
+                                  "detail": info})
+        except Exception:                  # noqa: BLE001
+            pass
         return {"ok": bool(ok), "detail": info}
 
     def send_back(self, name: str, msg: dict, text: str) -> dict:

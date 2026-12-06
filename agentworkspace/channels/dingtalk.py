@@ -93,6 +93,10 @@ CARD_ADAPTIVE = True
 #: 卡的收尾（``isFinalize``）盖成正文 —— 人看到的是一张卡从「处理中」变成答案，
 #: 而不是先空白、再凭空冒出一张新卡（第79轮用户报的就是这个）。
 CARD_PENDING = "处理中…"
+#: 这一轮**不会有正文**时，卡片收尾带的正文：一句状态，不是一句问话。
+#: 与它一起推的还有 ``isError`` —— 「结束了、但没成」是卡片自己的状态位
+#: （第81轮用户拍板：「这些话术现在不需要了，因为卡片已经有状态了」）。
+CARD_FAILED = "（这一轮没有回来）"
 # 群聊文本里 `@机器人` 的前缀（可能连着好几个）。
 _AT_PREFIX = re.compile(r"^\s*@[^\s@]+\s*")
 
@@ -323,7 +327,8 @@ def card_body(text: str, *, template_id: str, track_id: str, space_id: str,
 
 
 def card_finalize_body(text: str, *, track_id: str, guid: str,
-                        key: str = CARD_KEY, final: bool = True) -> Dict[str, Any]:
+                       key: str = CARD_KEY, final: bool = True,
+                       error: bool = False) -> Dict[str, Any]:
     """一次流式收尾的请求体 —— **纯函数**，形状直接被门钉住。
 
     三个拍板：
@@ -333,10 +338,14 @@ def card_finalize_body(text: str, *, track_id: str, guid: str,
         停在「处理中」。
       * ``guid`` 一次一换 —— 钉钉拿它认「同一次流式会话」，复用会让两段被当成一段。
 
-    只有这六个键。``isError`` 也**刻意不填**：那是「这次生成失败了」的语义，与正常
-    收尾是两条相反的信号，填错就是告诉平台这张卡烂尾了。
+    正常收尾**只有这六个键**：``isError`` 不填 —— 它是「这次生成失败了」的语义，
+    与正常收尾是两条相反的信号，多填一个就是告诉平台这张卡烂尾了。
+
+    **只有一种情况填它**（``error=True``）：这一轮**不会有正文了**（超时没等到结果）。
+    那时卡片必须带错误态收尾，否则它永远停在「处理中」—— 而「处理中」是一句谎话。
+    第81轮用户拍板：状态由卡片自己担，不再另发一句「没等到结果，要不要再问一次」。
     """
-    return {
+    body: Dict[str, Any] = {
         "outTrackId": str(track_id or ""),
         "guid": str(guid or ""),
         "key": str(key),
@@ -344,6 +353,9 @@ def card_finalize_body(text: str, *, track_id: str, guid: str,
         "isFull": True,
         "isFinalize": bool(final),
     }
+    if error:
+        body["isError"] = True
+    return body
 
 
 def _refused(raw: str) -> bool:
@@ -835,6 +847,47 @@ class DingTalk(Channel):
         msg["_card_track"] = track
         return True, {**info, "pending": str(text or CARD_PENDING)}
 
+    def send_status(self, msg: Dict[str, Any],
+                    error: bool = False) -> tuple[bool, Dict[str, Any]]:
+        """在**已经在转的那张卡**上收尾，把状态说出来 —— **不另发一条消息**。
+
+        第81轮用户的原话：「这一句没等到结果（等了太久也没等到这一轮的结果）。
+        要不要再问一次？ —— 这些话术现在不需要了，因为卡片已经有状态了」。
+        卡片本来就是那个状态位：它从「处理中…」开始，该以正文或错误态结束。
+        再补一条文字等于一句话说两遍，还把那句「要不要再问一次」塞进对话里。
+
+        所以这里只做一件事：对 ``msg["_card_track"]`` 那张卡推一帧收尾，成功后把
+        track 抹掉（这张卡已经结了）。
+
+        **失败时 track 留着**：上层会退回一条文字，而那条文字走 ``send_card`` 时认
+        这个 track —— 于是那张还在转的卡也能被同一段话收掉，不会留下没人管的卡。
+
+        Returns:
+            ``(做了没做, 细节)``。``False`` + ``skipped`` **不是错误**，是「这条频道
+            没有状态位」—— 上层据此退回文字（那里人没有别的途径知道发生了什么）。
+        """
+        if not self.card_mode:
+            return False, {"skipped": "文字模式没有状态位"}
+        if not self._streaming:
+            return False, {"skipped": "这个模版不吃流式，那张卡投出去就是最终态"}
+        track = str((msg or {}).get("_card_track") or "")
+        if not track:
+            return False, {"skipped": "这个会话上没有正在转的卡"}
+        try:
+            token = self.access_token()
+        except Exception as exc:               # noqa: BLE001 - 换不到就是做不了
+            self.log.warning("状态收尾换不到 accessToken：%s", exc)
+            return False, {"error": "换不到 accessToken"}
+        ok, info = self._finalize_card(track, CARD_FAILED, token, error=error)
+        if not ok:
+            self.log.warning("状态收尾失败 HTTP %s（%s）", info.get("http"),
+                             str(info.get("body") or "")[:200])
+            # 被拒的理由要是「模版不吃流式」也照记：判据和正常收尾是同一条。
+            info["no_streaming"] = self._forget_streaming(info.get("http"))
+            return False, info
+        msg.pop("_card_track", None)
+        return True, info
+
     def send_text(self, msg: Dict[str, Any], text: str) -> tuple[bool, Dict[str, Any]]:
         """回那个会话：**card 模式走卡片，其余走文字**（额外支持，不是替换）。
 
@@ -871,15 +924,16 @@ class DingTalk(Channel):
         # 界面上那句话只说「已改用文字」，查原因得能查到。
         return ok, {**info2, "card_error": why}
 
-    def _finalize_card(self, track_id: str, text: str,
-                       token: str) -> tuple[bool, Dict[str, Any]]:
+    def _finalize_card(self, track_id: str, text: str, token: str,
+                       error: bool = False) -> tuple[bool, Dict[str, Any]]:
         """给一张刚投出去的卡**收尾** → ``(成了没成, 细节)``。
 
         成功判据两样都要：HTTP 2xx **且** 回包里 ``success`` 不是 false。
         ``guid`` 每次新起一份 —— 见 ``card_finalize_body`` 的注释。
+        ``error=True`` 只在「这一轮不会有正文」时用（见 ``send_status``）。
         """
         payload = card_finalize_body(text, track_id=track_id,
-                                     guid=secrets.token_hex(8))
+                                     guid=secrets.token_hex(8), error=error)
         status, raw = put_json_status(
             CARD_STREAM_API, payload,
             headers={"x-acs-dingtalk-access-token": token})

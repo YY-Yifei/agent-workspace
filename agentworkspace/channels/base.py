@@ -89,6 +89,16 @@ class Channel:
         """
         return False, {"skipped": "这条频道没有「处理中」这条路"}
 
+    def send_status(self, msg: Dict[str, Any],
+                    error: bool = False) -> tuple[bool, Dict[str, Any]]:
+        """在「状态位」（AI 卡片）上收尾，**不另发一条消息**。
+
+        **默认什么也不做**：文字模式的频道没有状态位 —— 一条文字出去就是一句话，
+        没有「这是在更新一个状态」这条路。``False`` 不是错误，上层据此退回文字：
+        在那里，人除了那条消息**没有任何别的途径**知道发生了什么。
+        """
+        return False, {"skipped": "这条频道没有「状态位」"}
+
     def send_media(self, msg: Dict[str, Any], item: Dict[str, Any]) -> tuple[bool, Dict[str, Any]]:
         """把一个附件发回 ``msg`` 的来源会话 → ``(送到没送到, 细节)``。
 

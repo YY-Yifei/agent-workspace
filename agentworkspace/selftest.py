@@ -1797,6 +1797,86 @@ def _run() -> int:
               _ch_npok is False and not _ch_calls
               and bool(_ch_npinfo.get("skipped")), str(_ch_npinfo)[:200])
 
+        # 第81轮：**超时不再「说话」**。用户原话：「这一句没等到结果（等了太久也没等到
+        # 这一轮的结果）。要不要再问一次？ —— 这些话术现在不需要了，因为卡片已经有
+        # 状态了」。判据：**有状态位就让状态位说**（卡片收尾成错误态），没有才用文字。
+        _ch_norm = _cdt.card_finalize_body("正文", track_id="t1", guid="g1")
+        _ch_errm = _cdt.card_finalize_body("", track_id="t1", guid="g1", error=True)
+        check("正常收尾报文仍然只有六个键（isError 不填 —— 填了等于告诉平台这张卡烂尾）",
+              sorted(_ch_norm) == ["content", "guid", "isFinalize", "isFull", "key",
+                                   "outTrackId"], str(sorted(_ch_norm)))
+        check("「这一轮不会有正文」的收尾多带 isError: true（其余一模一样）",
+              _ch_errm.get("isError") is True
+              and sorted(set(_ch_errm) - set(_ch_norm)) == ["isError"]
+              and _ch_errm.get("isFinalize") is True, str(sorted(_ch_errm)))
+
+        _ch_smsg = dict(_ch_cmsg)
+        _ch_calls.clear()
+        try:
+            _cdt.post_json_status = _ch_fake_post
+            _cdt.put_json_status = _ch_fake_post
+            _ch_cardch.send_progress(_ch_smsg)
+            _ch_strack = str(_ch_smsg.get("_card_track") or "")
+            _ch_calls.clear()
+            _ch_sok, _ch_sinfo = _ch_cardch.send_status(_ch_smsg, error=True)
+        finally:
+            _cdt.post_json_status = _ch_real_post
+            _cdt.put_json_status = _ch_real_put
+        _ch_spost = [c for c in _ch_calls if c[0] == _cdt.CARD_API]
+        _ch_sput = [c for c in _ch_calls if c[0] == _cdt.CARD_STREAM_API]
+        check("超时：只在**那张已经在转的卡**上收尾（0 次投放、1 次收尾）",
+              _ch_sok is True and not _ch_spost and len(_ch_sput) == 1,
+              f"{_ch_sok} POST={len(_ch_spost)} PUT={len(_ch_sput)}")
+        check("超时收尾：同一个 outTrackId + isError + isFinalize（那张卡才算真结束）",
+              bool(_ch_sput)
+              and _ch_sput[0][1].get("outTrackId") == _ch_strack
+              and _ch_sput[0][1].get("isError") is True
+              and _ch_sput[0][1].get("isFinalize") is True
+              and _ch_sput[0][1].get("content") == _cdt.CARD_FAILED,
+              str(_ch_sput)[:240])
+        check("收尾之后这张卡就结了（track 抹掉，免得后面又盖回它）",
+              "_card_track" not in _ch_smsg, str(_ch_smsg)[:160])
+
+        # 三种「没有状态位」：一个请求都不发，且说清是 skipped（上层据此退回文字）。
+        for _ch_tag2, _ch_ch2, _ch_m2 in (
+                ("文字模式", _ch_plainmode, dict(_ch_cmsg)),
+                ("这个会话上没有正在转的卡", _ch_cardch, dict(_ch_cmsg)),
+                ("模版不吃流式", _ch_plain, dict(_ch_cmsg))):
+            _ch_calls.clear()
+            try:
+                _cdt.post_json_status = _ch_fake_post
+                _cdt.put_json_status = _ch_fake_post
+                _ch_nok2, _ch_ninfo2 = _ch_ch2.send_status(_ch_m2, error=True)
+            finally:
+                _cdt.post_json_status = _ch_real_post
+                _cdt.put_json_status = _ch_real_put
+            check(f"没有状态位（{_ch_tag2}）→ 什么也不发，且说清是 skipped（不是失败）",
+                  _ch_nok2 is False and not _ch_calls
+                  and bool(_ch_ninfo2.get("skipped")), f"{_ch_ninfo2} / {len(_ch_calls)}")
+
+        # 收尾也失败：如实说没成，但 **track 留着** —— 退回的那句话走 send_card 时认它，
+        # 于是那张还在转的卡被同一段话收掉（不然它永远转圈）。
+        def _ch_put500(url, payload=None, **kw):
+            _ch_calls.append((url, payload, kw.get("headers") or {}))
+            return 500, '{"success":false,"message":"boom"}'
+
+        _ch_fmsg2 = dict(_ch_cmsg)
+        _ch_calls.clear()
+        try:
+            _cdt.post_json_status = _ch_fake_post
+            _cdt.put_json_status = _ch_fake_post
+            _ch_cardch.send_progress(_ch_fmsg2)
+            _ch_calls.clear()
+            _cdt.put_json_status = _ch_put500
+            _ch_fok2, _ch_finfo2 = _ch_cardch.send_status(_ch_fmsg2, error=True)
+        finally:
+            _cdt.post_json_status = _ch_real_post
+            _cdt.put_json_status = _ch_real_put
+        check("超时收尾也失败（500）→ 说没成，但 **track 留着**（文字回退能收掉同一张卡）",
+              _ch_fok2 is False and "_card_track" in _ch_fmsg2
+              and _ch_cardch._streaming is True,
+              f"{_ch_fok2} {str(_ch_finfo2)[:160]}")
+
         # 已知不吃流式的模版：**不许**投占位卡 —— 投了没人收尾，会永远转圈。
         _ch_calls.clear()
         try:
@@ -2071,6 +2151,72 @@ def _run() -> int:
         check("这一轮的回答真的发回了那个会话（就是用户没收到的那一句）",
               _ch_chan.out == ["这一轮的回答"], str(_ch_chan.out))
         _ch_mgr3.stop()
+
+        # ---- 9c) 超时：状态由频道自己担（第81轮用户拍板）
+        #
+        # 「这一句没等到结果（…）。要不要再问一次？」这句话术不要了 —— 卡片本来
+        # 就是状态位。判据：有状态位就让状态位说；没有才退回一句话（那里不发，
+        # 人就永远等不到任何回应）。
+        class _ChStatusChan(_ChChan):
+            """会认「状态位」的频道（钉钉 AI 卡片就是这个角色）。"""
+
+            name = "dingtalk"
+
+            def __init__(self):
+                super().__init__()
+                self.status = []
+                self.texts = []
+
+            def send_progress(self, msg, text=""):
+                return True, {"pending": "处理中…"}
+
+            def send_status(self, msg, error=False):
+                self.status.append(bool(error))
+                return True, {"http": 200}
+
+            def send_text(self, msg, text):
+                self.texts.append(str(text))
+                return True, {"http": 200}
+
+        class _ChNoStatusChan(_ChStatusChan):
+            """没有状态位的频道（个人微信：一条文字出去就是一句话）。"""
+
+            name = "wechat"
+
+            def send_status(self, msg, error=False):
+                return False, {"skipped": "这条频道没有「状态位」"}
+
+        def _ch_expire_once(chan):
+            """投一句、把它拨老，让对账线程把它当超时结算掉。"""
+            mgr = _ChManager(_ChRt(), _ChHub(), _ch_root)
+            mgr.chans[chan.name] = chan
+            mgr.start()
+            try:
+                mgr._deliver(chan.name, {"text": "会超时的那一句", "kind": "user",
+                                         "peer_id": "u8", "display": "王五",
+                                         "user_id": "u8", "msg_id": "w8",
+                                         "reply_token": "ct"})
+                tick = mgr.bus.pending()[0]
+                tick.opened = _ch_now() - (_cbus.TTL + 1)
+                end = _ch_now() + 5.0
+                while _ch_now() < end and not (chan.status or chan.texts):
+                    time.sleep(0.05)
+            finally:
+                mgr.stop()
+
+        _ch_sc = _ChStatusChan()
+        _ch_expire_once(_ch_sc)
+        check("超时：卡片正在转 → 只在卡片上收尾（error=True），**一个字都不发**",
+              _ch_sc.status == [True] and _ch_sc.texts == [],
+              f"{_ch_sc.status} {_ch_sc.texts}")
+
+        _ch_nc = _ChNoStatusChan()
+        _ch_expire_once(_ch_nc)
+        check("超时：没有状态位的频道（微信）→ 仍然发一句话（不发就永远没人知道）",
+              len(_ch_nc.texts) == 1 and not _ch_nc.status, str(_ch_nc.texts)[:200])
+        check("那句话里不再有「要不要再问一次」这套话术（第81轮用户拍的）",
+              bool(_ch_nc.texts) and "再问一次" not in _ch_nc.texts[0]
+              and "没有回来" in _ch_nc.texts[0], str(_ch_nc.texts)[:200])
 
         _ch_mgr4 = _ChManager(_ChRt(), _ChHub(), _ch_root)
         _ch_mgr4._on_message("wechat", {"text": "第三句", "kind": "user",
