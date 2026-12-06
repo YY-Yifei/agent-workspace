@@ -265,6 +265,8 @@ class Manager:
                 else False,
                 "card_finalize": (bool(one.get("card_finalize", True))
                                   if config.supports_card(name) else False),
+                "card_progress": (bool(one.get("card_progress", True))
+                                  if config.supports_card(name) else False),
                 "pid": str(one.get("pid") or config.DEFAULT_PID),
                 "configured": config.configured(name, one),
                 "missing": config.missing(name, one),
@@ -485,6 +487,10 @@ class Manager:
             return {"status": "bad", "message": why}
         ticket = self.bus.open(pid, key)
         ticket.extra = {"msg": msg, "channel": name}
+        # **先给一声「收到了」**：AI 卡片投出去天生是流式态（钉钉里显示「处理中」），
+        # 两三秒内人就有反馈；等回答生成完，``send_card`` 再把同一张卡盖成正文。
+        # 不支持的频道什么也不做（微信 / 文字模式），照常等最终回答。
+        self.progress(name, msg)
         res = self._send_with_retry(pid, msg["text"], msg.get("images"))
         if res.get("status") != "ok":
             why = res.get("message") or "送不进去"
@@ -556,6 +562,10 @@ class Manager:
         body = "\n".join(x for x in [text.strip(), *notes] if x).strip()
         if body:
             self.send_back(channel, msg, body)
+        elif msg.get("_card_track"):
+            # 「处理中」那张卡已经投出去了，这一轮却没有正文：也得收尾，
+            # 否则它在钉钉里永远转圈（比一句「没有输出」糟得多）。
+            self.send_back(channel, msg, "（这一轮没有输出）")
         for item in items:
             self.send_media(channel, msg, item)
 
@@ -586,6 +596,25 @@ class Manager:
                                   "detail": info})
         except Exception:                      # noqa: BLE001
             pass
+        return {"ok": bool(ok), "detail": info}
+
+    def progress(self, name: str, msg: dict) -> dict:
+        """先给对方一张「处理中」（**只有支持的频道才做**）。失败不算错。
+
+        它是一次**尽力而为的提示**：投不出去，回答那条路照常走（那时 ``send_card``
+        没有 track、自己新建一张卡）。所以这里只记日志，不改频道状态 ——
+        把一句「处理中没投出去」写成频道故障，会让人去查一个不存在的连接问题。
+        """
+        ch = self.chans.get(name)
+        if ch is None:
+            return {"ok": False, "message": f"这个频道没在跑：{name}"}
+        try:
+            ok, info = ch.send_progress(msg)
+        except Exception as exc:               # noqa: BLE001 - 提示失败不该冒到投递线程外
+            self.log.warning("处理中没投出去（%s）：%s", name, exc)
+            return {"ok": False, "detail": {"error": f"{type(exc).__name__}: {exc}"}}
+        if not ok and not str(info.get("skipped") or ""):
+            self.log.warning("处理中没投出去（%s）：%s", name, info)
         return {"ok": bool(ok), "detail": info}
 
     def send_back(self, name: str, msg: dict, text: str) -> dict:

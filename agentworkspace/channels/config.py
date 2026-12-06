@@ -50,10 +50,11 @@ CHANNELS: dict[str, dict] = {
         # 「退回文字」，是「发不出去」—— 所以它算「还没配齐」，频道不起。
         "requires_when": {"card_mode": ("card_template_id",)},
         # 布尔开关（与字段表分开：它们没有「取值」，只有开/关）。
-        "switches": ("enabled", "at_only", "card_mode", "card_finalize"),
+        "switches": ("enabled", "at_only", "card_mode", "card_finalize",
+                      "card_progress"),
         # 开关的默认值：**没写就是关**（新能力不改变老用户看到的东西）。
         # `card_finalize` 是例外 —— 见 `save` 里那段注释。
-        "switch_defaults": {"card_finalize": True},
+        "switch_defaults": {"card_finalize": True, "card_progress": True},
         "supports_card": True,
         "login": False,
         "room_note": "群里 @ 它才回（钉钉报文的 isInAtList 就是这条判据）。",

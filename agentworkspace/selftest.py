@@ -1621,6 +1621,123 @@ def _run() -> int:
               and not [c for c in _ch_calls if c[0] == _cdt.CARD_STREAM_API],
               str([c[0].rsplit("/", 1)[-1] for c in _ch_calls]))
 
+        # 第79轮：**中间态**。用户原话「最终渲染是正常的，但似乎没有收到『处理中』
+        # 这个状态」—— 原来卡片是**生成完之后**才一次投出去的：人先看到一片空白，
+        # 再突然出现一张完整答案。现在消息一到先投一张占位卡，回答好了再收尾成正文。
+        _ch_pmsg = dict(_ch_cmsg)
+        _ch_calls.clear()
+        try:
+            _cdt.post_json_status = _ch_fake_post
+            _cdt.put_json_status = _ch_fake_post
+            _ch_pok, _ch_pinfo = _ch_cardch.send_progress(_ch_pmsg)
+        finally:
+            _cdt.post_json_status = _ch_real_post
+            _cdt.put_json_status = _ch_real_put
+        _ch_ppost = [c for c in _ch_calls if c[0] == _cdt.CARD_API]
+        _ch_pparam = ((((_ch_ppost[0][1] if _ch_ppost else {}).get("cardData")) or {})
+                      .get("cardParamMap")) or {}
+        check("处理中：消息一到就投一张占位卡，正文是「处理中…」，且**只投放、不收尾**",
+              _ch_pok is True and len(_ch_ppost) == 1
+              and not [c for c in _ch_calls if c[0] == _cdt.CARD_STREAM_API]
+              and _ch_pparam.get("content") == _cdt.CARD_PENDING,
+              f"{_ch_pok} {_ch_pparam}")
+        check("处理中：占位卡也走自适应宽度（不然那行字会挤成一列）",
+              json.loads(_ch_pparam.get("config") or "{}") == {"autoLayout": True},
+              str(_ch_pparam.get("config")))
+        check("处理中：那张卡的 outTrackId 记回 msg 上（下一步收尾认它）",
+              bool(_ch_ppost)
+              and _ch_pmsg.get("_card_track") == _ch_ppost[0][1].get("outTrackId"),
+              str(_ch_pmsg.get("_card_track")))
+
+        # 回答到了 → **收尾同一张卡**，不再投第二张。
+        _ch_calls.clear()
+        try:
+            _cdt.post_json_status = _ch_fake_post
+            _cdt.put_json_status = _ch_fake_post
+            _ch_rok, _ch_rinfo = _ch_cardch.send_text(_ch_pmsg, "真回答")
+        finally:
+            _cdt.post_json_status = _ch_real_post
+            _cdt.put_json_status = _ch_real_put
+        _ch_rpost = [c for c in _ch_calls if c[0] == _cdt.CARD_API]
+        _ch_rstream = [c for c in _ch_calls if c[0] == _cdt.CARD_STREAM_API]
+        check("回答到了 → 收尾那张**已经投出去的**卡（同一个 outTrackId，不投第二张）",
+              _ch_rok is True and not _ch_rpost and len(_ch_rstream) == 1
+              and _ch_rstream[0][1].get("outTrackId")
+              == _ch_ppost[0][1].get("outTrackId")
+              and _ch_rstream[0][1].get("content") == "真回答"
+              and _ch_rstream[0][1].get("isFull") is True
+              and _ch_rstream[0][1].get("isFinalize") is True,
+              f"{_ch_rok} {str(_ch_rstream)[:240]}")
+        check("收尾之后把 msg 上的 track 抹掉（不然下一块会盖回同一张卡）",
+              "_card_track" not in _ch_pmsg, str(_ch_pmsg)[:160])
+
+        # 超长回答：第一块盖占位卡，剩下的块各投各的（一张卡装不下 4000 字以上）。
+        _ch_lmsg = dict(_ch_cmsg)
+        _ch_calls.clear()
+        try:
+            _cdt.post_json_status = _ch_fake_post
+            _cdt.put_json_status = _ch_fake_post
+            _ch_cardch.send_progress(_ch_lmsg)
+            _ch_ltrack = str(_ch_lmsg.get("_card_track") or "")
+            _ch_calls.clear()
+            _ch_lok, _ch_linfo = _ch_cardch.send_text(
+                _ch_lmsg, "长" * (_cdt.TEXT_CHUNK + 50))
+        finally:
+            _cdt.post_json_status = _ch_real_post
+            _cdt.put_json_status = _ch_real_put
+        _ch_lpost = [c for c in _ch_calls if c[0] == _cdt.CARD_API]
+        _ch_lstream = [c for c in _ch_calls if c[0] == _cdt.CARD_STREAM_API]
+        check("超长回答：第一块收尾占位卡，其余块各投各的（1 次投放 + 2 次收尾）",
+              _ch_lok is True and len(_ch_lpost) == 1 and len(_ch_lstream) == 2
+              and _ch_lstream[0][1].get("outTrackId") == _ch_ltrack,
+              f"{_ch_lok} POST={len(_ch_lpost)} PUT={len(_ch_lstream)}")
+
+        # 占位卡投不出去：只是「这一声没发出来」，不留 track、不抛。
+        _ch_fmsg = dict(_ch_cmsg)
+        _ch_calls.clear()
+        try:
+            _cdt.post_json_status = _ch_fail_post
+            _cdt.put_json_status = _ch_fail_post
+            _ch_fpok, _ch_fpinfo = _ch_cardch.send_progress(_ch_fmsg)
+        finally:
+            _cdt.post_json_status = _ch_real_post
+            _cdt.put_json_status = _ch_real_put
+        check("占位卡投不出去 → 如实说没成、msg 上不留 track（回答照常新建一张卡）",
+              _ch_fpok is False and "投放失败" in str(_ch_fpinfo.get("error") or "")
+              and "_card_track" not in _ch_fmsg, str(_ch_fpinfo)[:200])
+
+        # 开关关掉：一个请求都不发。
+        _ch_noprog = _cdt.DingTalk("dingtalk",
+                                   {"client_id": "cid", "client_secret": "sec",
+                                    "card_mode": True, "card_template_id": "tpl9",
+                                    "card_progress": False})
+        _ch_noprog.access_token = lambda: "TOKEN-1"
+        _ch_calls.clear()
+        try:
+            _cdt.post_json_status = _ch_fake_post
+            _cdt.put_json_status = _ch_fake_post
+            _ch_npok, _ch_npinfo = _ch_noprog.send_progress(dict(_ch_cmsg))
+        finally:
+            _cdt.post_json_status = _ch_real_post
+            _cdt.put_json_status = _ch_real_put
+        check("「先投处理中」可以关 → 一个请求都不发，且说清是 skipped（不是失败）",
+              _ch_npok is False and not _ch_calls
+              and bool(_ch_npinfo.get("skipped")), str(_ch_npinfo)[:200])
+
+        # 普通卡片模版（收尾关着）：**不许**投占位卡 —— 投了没人收尾，会永远转圈。
+        _ch_nofin.access_token = lambda: "TOKEN-1"
+        _ch_calls.clear()
+        try:
+            _cdt.post_json_status = _ch_fake_post
+            _cdt.put_json_status = _ch_fake_post
+            _ch_nfpok, _ch_nfpinfo = _ch_nofin.send_progress(dict(_ch_cmsg))
+        finally:
+            _cdt.post_json_status = _ch_real_post
+            _cdt.put_json_status = _ch_real_put
+        check("收尾关着（普通卡片模版）→ 不投占位卡（投了没人收，那张卡永远转圈）",
+              _ch_nfpok is False and not _ch_calls
+              and bool(_ch_nfpinfo.get("skipped")), str(_ch_nfpinfo)[:200])
+
         # ---- 4) 微信：iLink 的几处硬形状
         _ch_w1 = _cwc.parse_inbound({"message_type": 1, "from_user_id": "u1",
                                      "context_token": "ct", "msg_id": "w1",

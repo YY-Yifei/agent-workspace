@@ -463,6 +463,12 @@ def _probe(port: int) -> dict:
                 "return !!(w && !w.hidden);})()")
             box["chCardFinalChecked"] = win.evaluate_js(
                 "document.querySelector('#chcfinal').checked")
+            # 第79轮：**先投一张「处理中」**。消息一到就有反馈，回答好了再收尾成正文。
+            box["chCardProgShown"] = win.evaluate_js(
+                "(function(){var w=document.querySelector('#chcprogwrap');"
+                "return !!(w && !w.hidden);})()")
+            box["chCardProgChecked"] = win.evaluate_js(
+                "document.querySelector('#chcprog').checked")
             # 上一版那块「回调地址」必须彻底没了 —— 它还在，就说明回调那套也还在
             box["chNoCallback"] = win.evaluate_js("!document.querySelector('#chcb')")
             box["chQrHidden"] = win.evaluate_js("document.querySelector('#chqr').hidden")
@@ -492,6 +498,9 @@ def _probe(port: int) -> dict:
                 "return !!(w && w.hidden);})()")
             box["chWxCardFinalHidden"] = win.evaluate_js(
                 "(function(){var w=document.querySelector('#chcfinalwrap');"
+                "return !!(w && w.hidden);})()")
+            box["chWxCardProgHidden"] = win.evaluate_js(
+                "(function(){var w=document.querySelector('#chcprogwrap');"
                 "return !!(w && w.hidden);})()")
 
             # ---- 扫码那条路**真跑一遍**（第75轮）--------------------------
@@ -743,6 +752,10 @@ def _judge(r: dict, box: dict, disk: dict, api: dict) -> list[dict]:
          "ok": box.get("chCardFinalShown") is True
                and box.get("chCardFinalChecked") is True,
          "detail": f"{box.get('chCardFinalShown')} / {box.get('chCardFinalChecked')}"},
+        {"name": "旁边还有「先投一张处理中卡片」，且默认勾上（消息一到就有反馈）",
+         "ok": box.get("chCardProgShown") is True
+               and box.get("chCardProgChecked") is True,
+         "detail": f"{box.get('chCardProgShown')} / {box.get('chCardProgChecked')}"},
         {"name": "密文项在真页面里也是空的（只有一个，且是空的）",
          "ok": bool(secvals) and len(secvals) == 1
                and all(v == "" for v in secvals), "detail": str(secvals)},
@@ -759,6 +772,9 @@ def _judge(r: dict, box: dict, disk: dict, api: dict) -> list[dict]:
         {"name": "微信那页的「投放后收尾」也整块藏了（同一处判据，不是两处）",
          "ok": box.get("chWxCardFinalHidden") is True,
          "detail": str(box.get("chWxCardFinalHidden"))},
+        {"name": "微信那页的「先投处理中」也整块藏了（没有卡片就没有中间态）",
+         "ok": box.get("chWxCardProgHidden") is True,
+         "detail": str(box.get("chWxCardProgHidden"))},
         {"name": "微信那一页有「扫码绑定」按钮和二维码的位置（真页面里看得见）",
          "ok": str(box.get("chWxBtn")).strip() in ("扫码绑定", "重新扫码")
                and box.get("chWxQrShown") is True,

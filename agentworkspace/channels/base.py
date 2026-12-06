@@ -79,6 +79,16 @@ class Channel:
         """
         raise NotImplementedError
 
+    def send_progress(self, msg: Dict[str, Any],
+                      text: str = "") -> tuple[bool, Dict[str, Any]]:
+        """回话之前先给一声「处理中」 → ``(做了没做, 细节)``。
+
+        **默认什么也不做**：这条频道没有「中间态」这条路（微信的 iLink 一次只能回
+        一段文字，钉钉的文字模式同理）。``False`` 不是错误 —— 上层据此当成
+        「不支持」，照常等最终回答。只有真能投占位的地方（钉钉 card 模式）才做。
+        """
+        return False, {"skipped": "这条频道没有「处理中」这条路"}
+
     def send_media(self, msg: Dict[str, Any], item: Dict[str, Any]) -> tuple[bool, Dict[str, Any]]:
         """把一个附件发回 ``msg`` 的来源会话 → ``(送到没送到, 细节)``。
 

@@ -89,6 +89,10 @@ CARD_STREAM_API = f"{OPEN_API}/v1.0/card/streaming"
 CARD_KEY = "content"
 #: 卡片宽度**默认自适应**：模版里的 ``config`` 变量（``{"autoLayout": true}``）。
 CARD_ADAPTIVE = True
+#: 占位卡的正文：**「处理中」这一帧也要真投出去**。卡片先转圈，回答好了再被同一张
+#: 卡的收尾（``isFinalize``）盖成正文 —— 人看到的是一张卡从「处理中」变成答案，
+#: 而不是先空白、再凭空冒出一张新卡（第79轮用户报的就是这个）。
+CARD_PENDING = "处理中…"
 # 群聊文本里 `@机器人` 的前缀（可能连着好几个）。
 _AT_PREFIX = re.compile(r"^\s*@[^\s@]+\s*")
 
@@ -413,6 +417,16 @@ class DingTalk(Channel):
         多推一帧收尾不但没用，还可能被平台拒（那时整条回话会白退回文字）。
         """
         return self.option_bool("card_finalize", True)
+
+    @property
+    def card_progress(self) -> bool:
+        """回话之前**先投一张「处理中」的卡**（默认要）。
+
+        只在 **AI 卡片**这条路成立：它投出去天生是流式态，正文可以后面再盖。
+        普通卡片模版投出去就是最终态 —— 先投一张「处理中」会**留在那里没人收尾**，
+        所以 ``send_progress`` 还要求 ``card_finalize`` 开着。
+        """
+        return self.option_bool("card_progress", True)
 
     @property
     def card_template_id(self) -> str:
@@ -745,6 +759,67 @@ class DingTalk(Channel):
         self._enqueue(msg, data)
 
     # -- 发 -------------------------------------------------------------
+    def _deliver_card(self, msg: Dict[str, Any], text: str,
+                      token: str = "") -> tuple[bool, Dict[str, Any]]:
+        """把一张卡**建出来投出去**（**不收尾**）→ ``(成没成, 细节)``。
+
+        成功时 ``info["track"]`` 就是这张卡的 ``outTrackId`` —— 收尾认的只有它。
+        模版 ID / 会话 id / accessToken 缺哪一样都当场说清，而不是发一份注定
+        失败的 body。
+        """
+        template = self.card_template_id
+        if not template:
+            return False, {"error": "card 模式要求填模版 ID"}
+        group = str((msg or {}).get("kind") or "") == "room"
+        space = card_space_id(str((msg or {}).get("kind") or ""),
+                              str((msg or {}).get("conversation_id") or ""),
+                              str((msg or {}).get("user_id") or ""))
+        if not space:
+            return False, {"error": "card 模式缺会话 id，报文里没有 "
+                                    "conversationId / 发送者 id"}
+        if not token:
+            try:
+                token = self.access_token()
+            except Exception as exc:            # noqa: BLE001 - 换不到就是发不出去
+                self.log.warning("换 accessToken 失败：%s", exc)
+                return False, {"error": "卡片换不到 accessToken"}
+        track = card_track_id(int(time.time() * 1000), secrets.token_hex(4))
+        payload = card_body(str(text or ""), template_id=template, track_id=track,
+                            space_id=space, robot_code=self.robot_code, group=group)
+        status, raw = post_json_status(
+            CARD_API, payload, headers={"x-acs-dingtalk-access-token": token})
+        info: Dict[str, Any] = {"http": status, "body": raw[:500], "track": track}
+        # 200 + {"success": false} 也是失败：状态码只说「请求收到了」。
+        if status not in (200, 201, 204) or _refused(raw):
+            return False, {**info, "error": f"卡片投放失败 HTTP {status}"}
+        return True, info
+
+    def send_progress(self, msg: Dict[str, Any],
+                      text: str = "") -> tuple[bool, Dict[str, Any]]:
+        """先投一张「处理中」的卡 —— **「收到了，正在做」这件事必须有中间态**。
+
+        第79轮用户的原话：「最终渲染是正常的，但似乎没有收到『处理中』这个状态」。
+        原来卡片是**生成完之后**才一次投出去的：人先看到一片空白，然后突然出现
+        一张完整答案。现在换成两阶段 —— 这里只投放（content 是占位文案），
+        收尾交给 ``send_card``：它认 ``msg["_card_track"]``，把同一张卡盖成正文。
+
+        什么时候不做：``card_mode`` / ``card_finalize`` / ``card_progress`` 有一个
+        没开就不做 —— 普通卡片模版没有流式态，投一张「处理中」的卡只会留在那里
+        没人收尾。失败也只是「这一声没发出来」，不影响后面的回答。
+        """
+        if not (self.card_mode and self.card_finalize and self.card_progress):
+            return False, {"skipped": "这条路没有「处理中」的中间态"}
+        if not isinstance(msg, dict):
+            return False, {"error": "消息不是 dict，记不住那张卡"}
+        ok, info = self._deliver_card(msg, text or CARD_PENDING)
+        if not ok:
+            return False, info
+        track = str(info.get("track") or "")
+        if not track:
+            return False, {**info, "error": "投放回包里没有 outTrackId"}
+        msg["_card_track"] = track
+        return True, {**info, "pending": str(text or CARD_PENDING)}
+
     def send_text(self, msg: Dict[str, Any], text: str) -> tuple[bool, Dict[str, Any]]:
         """回那个会话：**card 模式走卡片，其余走文字**（额外支持，不是替换）。
 
@@ -754,6 +829,15 @@ class DingTalk(Channel):
         """
         body = str(text or "").strip()
         if not body:
+            # 「处理中」那张卡已经投出去了：这一轮没有正文也得收尾，
+            # 否则它在钉钉里永远转圈（比没回答更糟）。
+            track = str((msg or {}).pop("_card_track", "") or "")
+            if track and self.card_mode:
+                try:
+                    self._finalize_card(track, "（这一轮没有输出）",
+                                        self.access_token())
+                except Exception as exc:     # noqa: BLE001 - 收尾失败也不该炸
+                    self.log.warning("空回答时收尾失败：%s", exc)
             return True, {"skipped": "没有内容可发"}
         if not self.card_mode:
             return self._send_plain(msg, body)
@@ -797,6 +881,11 @@ class DingTalk(Channel):
         ``PUT /v1.0/card/streaming`` 收尾（``isFull`` + ``isFinalize``）。少了第二步，
         AI 卡片在钉钉客户端里**永远停在「处理中」** —— 正文等于没送到人手里。
 
+        **如果这张卡已经被 ``send_progress`` 投出去了**（``msg["_card_track"]``），
+        这里不再投第二张：直接对那张卡收尾，把「处理中…」盖成正文。人看到的是
+        同一张卡在长大，而不是先空白、再凭空冒出第二张。超长正文照旧分块 ——
+        第一块收尾到占位卡，其余块各投各的。
+
         失败时 ``info["sent"]`` 是**已经真的能被看见的字数** —— 上层据此只把剩下的
         退回文字，不重复。收尾失败的那一块**不算送出去**：卡还在转圈，人看不见正文。
         """
@@ -816,9 +905,25 @@ class DingTalk(Channel):
             self.log.warning("换 accessToken 失败：%s", exc)
             return False, {"sent": 0, "error": "卡片换不到 accessToken"}
         body = str(text or "")
+        # 「处理中」那张卡只认一次：pop 掉，下一块正文才不会又盖回它身上。
+        pending = str((msg or {}).pop("_card_track", "") or "")
         info: Dict[str, Any] = {}
         for start in range(0, len(body), TEXT_CHUNK):
             chunk = body[start:start + TEXT_CHUNK]
+            if pending:
+                track, pending = pending, ""
+                info = {"track": track, "reused": True}
+                if self.card_finalize:
+                    ok, fin = self._finalize_card(track, chunk, token)
+                    info["finalize"] = fin
+                    if not ok:
+                        why = f"卡片收尾失败 HTTP {fin.get('http')}"
+                        self.log.warning("%s（%s）", why,
+                                         str(fin.get("body") or "")[:200])
+                        # `sent` 停在 start：这一块不算送出去，正文整块退回文字。
+                        return False, {**info, "sent": start, "error": why}
+                info["sent"] = start + len(chunk)
+                continue
             # outTrackId 是两步之间**唯一的把手**：收尾认的就是它。
             track = card_track_id(int(time.time() * 1000), secrets.token_hex(4))
             payload = card_body(
@@ -827,7 +932,7 @@ class DingTalk(Channel):
             status, raw = post_json_status(
                 CARD_API, payload,
                 headers={"x-acs-dingtalk-access-token": token})
-            info = {"http": status, "body": raw[:500], "sent": start}
+            info = {"http": status, "body": raw[:500], "sent": start, "track": track}
             # 200 + {"success": false} 也是失败：状态码只说「请求收到了」。
             if status not in (200, 201, 204) or _refused(raw):
                 return False, {**info, "error": f"卡片投放失败 HTTP {status}"}
