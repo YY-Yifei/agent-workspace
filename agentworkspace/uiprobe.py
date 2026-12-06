@@ -456,19 +456,15 @@ def _probe(port: int) -> dict:
                 "return !!(w && !w.hidden);})()")
             box["chCardChecked"] = win.evaluate_js(
                 "document.querySelector('#chcard').checked")
-            # 第78轮：**收尾**那一格。它默认是**开**的 —— 与卡片模式那格相反，
-            # 因为收尾不做，AI 卡片在钉钉里永远停在「处理中」。
-            box["chCardFinalShown"] = win.evaluate_js(
-                "(function(){var w=document.querySelector('#chcfinalwrap');"
-                "return !!(w && !w.hidden);})()")
-            box["chCardFinalChecked"] = win.evaluate_js(
-                "document.querySelector('#chcfinal').checked")
-            # 第79轮：**先投一张「处理中」**。消息一到就有反馈，回答好了再收尾成正文。
-            box["chCardProgShown"] = win.evaluate_js(
-                "(function(){var w=document.querySelector('#chcprogwrap');"
-                "return !!(w && !w.hidden);})()")
-            box["chCardProgChecked"] = win.evaluate_js(
-                "document.querySelector('#chcprog').checked")
+            # 第80轮：那两格从设置里**拿掉了**（用户拍板：内建，不是选项）。
+            # 这里问的是「真页面上还有没有这个元素」—— 源码删了、页面读到旧缓存
+            # 的 HTML 时，这两条会红，正是要它红的地方。
+            box["chNoCardFinal"] = win.evaluate_js(
+                "!document.querySelector('#chcfinalwrap')"
+                " && !document.querySelector('#chcfinal')")
+            box["chNoCardProg"] = win.evaluate_js(
+                "!document.querySelector('#chcprogwrap')"
+                " && !document.querySelector('#chcprog')")
             # 上一版那块「回调地址」必须彻底没了 —— 它还在，就说明回调那套也还在
             box["chNoCallback"] = win.evaluate_js("!document.querySelector('#chcb')")
             box["chQrHidden"] = win.evaluate_js("document.querySelector('#chqr').hidden")
@@ -496,12 +492,10 @@ def _probe(port: int) -> dict:
             box["chWxCardHidden"] = win.evaluate_js(
                 "(function(){var w=document.querySelector('#chcardwrap');"
                 "return !!(w && w.hidden);})()")
-            box["chWxCardFinalHidden"] = win.evaluate_js(
-                "(function(){var w=document.querySelector('#chcfinalwrap');"
-                "return !!(w && w.hidden);})()")
-            box["chWxCardProgHidden"] = win.evaluate_js(
-                "(function(){var w=document.querySelector('#chcprogwrap');"
-                "return !!(w && w.hidden);})()")
+            box["chWxNoCardFinal"] = win.evaluate_js(
+                "!document.querySelector('#chcfinalwrap')")
+            box["chWxNoCardProg"] = win.evaluate_js(
+                "!document.querySelector('#chcprogwrap')")
 
             # ---- 扫码那条路**真跑一遍**（第75轮）--------------------------
             # 事故：进度「正在拿二维码…」被写进 error，前端把「error 非空」当失败，
@@ -748,14 +742,12 @@ def _judge(r: dict, box: dict, disk: dict, api: dict) -> list[dict]:
         {"name": "钉钉抽屉里摆着「用卡片回话」的开关，且默认不勾（额外支持，不是默认）",
          "ok": box.get("chCardShown") is True and box.get("chCardChecked") is False,
          "detail": f"{box.get('chCardShown')} / {box.get('chCardChecked')}"},
-        {"name": "旁边那格「投放后收尾」也在，且默认**勾上**（不做它卡片永远处理中）",
-         "ok": box.get("chCardFinalShown") is True
-               and box.get("chCardFinalChecked") is True,
-         "detail": f"{box.get('chCardFinalShown')} / {box.get('chCardFinalChecked')}"},
-        {"name": "旁边还有「先投一张处理中卡片」，且默认勾上（消息一到就有反馈）",
-         "ok": box.get("chCardProgShown") is True
-               and box.get("chCardProgChecked") is True,
-         "detail": f"{box.get('chCardProgShown')} / {box.get('chCardProgChecked')}"},
+        {"name": "「投放后收尾」那格**不在页面上**（第80轮起内建：AI 卡片必须收尾）",
+         "ok": box.get("chNoCardFinal") is True,
+         "detail": str(box.get("chNoCardFinal"))},
+        {"name": "「先投一张处理中」那格也不在（内建：消息一到就该有反馈）",
+         "ok": box.get("chNoCardProg") is True,
+         "detail": str(box.get("chNoCardProg"))},
         {"name": "密文项在真页面里也是空的（只有一个，且是空的）",
          "ok": bool(secvals) and len(secvals) == 1
                and all(v == "" for v in secvals), "detail": str(secvals)},
@@ -769,12 +761,10 @@ def _judge(r: dict, box: dict, disk: dict, api: dict) -> list[dict]:
          "ok": box.get("chWxFields") == 0, "detail": str(box.get("chWxFields"))},
         {"name": "微信那页整个「卡片模式」开关都藏了（它没有卡片这条路）",
          "ok": box.get("chWxCardHidden") is True, "detail": str(box.get("chWxCardHidden"))},
-        {"name": "微信那页的「投放后收尾」也整块藏了（同一处判据，不是两处）",
-         "ok": box.get("chWxCardFinalHidden") is True,
-         "detail": str(box.get("chWxCardFinalHidden"))},
-        {"name": "微信那页的「先投处理中」也整块藏了（没有卡片就没有中间态）",
-         "ok": box.get("chWxCardProgHidden") is True,
-         "detail": str(box.get("chWxCardProgHidden"))},
+        {"name": "微信那页同样没有「投放后收尾」/「先投处理中」这两格",
+         "ok": box.get("chWxNoCardFinal") is True
+               and box.get("chWxNoCardProg") is True,
+         "detail": f"{box.get('chWxNoCardFinal')} / {box.get('chWxNoCardProg')}"},
         {"name": "微信那一页有「扫码绑定」按钮和二维码的位置（真页面里看得见）",
          "ok": str(box.get("chWxBtn")).strip() in ("扫码绑定", "重新扫码")
                and box.get("chWxQrShown") is True,

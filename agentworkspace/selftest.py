@@ -1365,10 +1365,35 @@ def _run() -> int:
         check("card_mode 默认关（「额外支持」不改变老用户看到的东西）",
               _ccfg.public_one("dingtalk", {}).get("card_mode") is False
               and _ccfg.public_one("dingtalk", {}).get("supports_card") is True, "")
-        check("收尾默认**开**（它只在 card 模式下有意义，而 card 模式默认关）",
-              _ccfg.public_one("dingtalk", {}).get("card_finalize") is True
-              and _ccfg.public_one("wechat", {}).get("card_finalize") is False,
-              str(_ccfg.public_one("dingtalk", {}).get("card_finalize")))
+        # 第80轮用户拍板：「投放后收尾，先投一张应该是默认行为，不需放到设置」。
+        # 于是这两个键**不再是配置** —— 不下发、不收、不落盘。
+        check("「投放后收尾」「先投处理中」不再是配置项（内建：不下发、不收、不落盘）",
+              "card_finalize" not in _ccfg.public_one("dingtalk", {})
+              and "card_progress" not in _ccfg.public_one("dingtalk", {})
+              and not any(k in _ccfg.CHANNELS["dingtalk"]["switches"]
+                          for k in ("card_finalize", "card_progress")),
+              str(sorted(_ccfg.public_one("dingtalk", {}))))
+        # 旧 config.json 里还写着这两个键（上一版存下来的）也不能再改变行为：
+        # 读盘那一层就剥掉 —— 运行时**根本没有**这两个键。
+        _ch_old = Path(_ch_mkdtemp(prefix="aw-cfg80-"))
+        (_ch_old / "config.json").write_text(
+            '{"channels": {"dingtalk": {"client_id": "c", "client_secret": "s",'
+            ' "card_mode": true, "card_template_id": "t",'
+            ' "card_finalize": false, "card_progress": false}}}',
+            encoding="utf-8")
+        _ch_oldone = _ccfg.load(_ch_old).get("dingtalk") or {}
+        check("旧 config.json 里残留这两个键 → 读出来就没了（残留不可能再生效）",
+              "card_finalize" not in _ch_oldone
+              and "card_progress" not in _ch_oldone
+              and _ch_oldone.get("card_mode") is True
+              and _ch_oldone.get("card_template_id") == "t",
+              str(sorted(_ch_oldone)))
+        _ch_html = ((Path(_cdt.__file__).resolve().parent.parent
+                     / "web" / "index.html").read_text(encoding="utf-8"))
+        check("设置页里那两格连 label 带 JS 一起没了（不是只藏 input）",
+              "chcfinal" not in _ch_html and "chcprog" not in _ch_html
+              and "card_finalize" not in _ch_html
+              and "card_progress" not in _ch_html, "")
 
         _ch_sp_group = _cdt.card_space_id("room", "conv1", "u1")
         _ch_sp_user = _cdt.card_space_id("user", "conv1", "u1")
@@ -1602,24 +1627,73 @@ def _run() -> int:
               and not [c for c in _ch_calls if c[0] == _cdt.CARD_STREAM_API],
               str(_ch_rinfo)[:240])
 
-        _ch_nofin = _cdt.DingTalk("dingtalk",
+        # 第80轮：普通卡片模版（不吃流式）**不靠开关**，靠平台自己说。
+        # 收尾被 400 拒 = 这个模版不是 AI 卡片：正文已经随投放进去了（投出去就是最终态），
+        # 按**送到了**算并记住它 —— 此后连收尾帧都不发。
+        _ch_plain = _cdt.DingTalk("dingtalk",
                                   {"client_id": "cid", "client_secret": "sec",
-                                   "card_mode": True, "card_template_id": "tpl9",
-                                   "card_finalize": False})
-        _ch_nofin.access_token = lambda: "TOKEN-1"
+                                   "card_mode": True, "card_template_id": "tplP"})
+        _ch_plain.access_token = lambda: "TOKEN-1"
+
+        def _ch_plain_post(url, payload=None, **kw):
+            _ch_calls.append((url, payload, kw.get("headers") or {}))
+            if url == _cdt.CARD_STREAM_API:
+                return 400, '{"code":"InvalidTemplateId"}'
+            return 200, "{}"
+
         _ch_calls.clear()
         try:
-            _cdt.post_json_status = _ch_fake_post
-            _cdt.put_json_status = _ch_fake_post
-            _ch_qok, _ch_qinfo = _ch_nofin.send_card(_ch_cmsg, "卡片正文")
+            _cdt.post_json_status = _ch_plain_post
+            _cdt.put_json_status = _ch_plain_post
+            _ch_qok, _ch_qinfo = _ch_plain.send_card(_ch_cmsg, "卡片正文")
         finally:
             _cdt.post_json_status = _ch_real_post
             _cdt.put_json_status = _ch_real_put
-        check("收尾可以关（普通卡片模版用不上流式）→ 只投放、不发那第二个请求",
-              _ch_qok is True
-              and bool([c for c in _ch_calls if c[0] == _cdt.CARD_API])
+        check("普通卡片模版：收尾被 400 拒 → 记成「不吃流式」、按**送到了**算（不退回文字）",
+              _ch_qok is True and _ch_qinfo.get("no_streaming") is True
+              and "tplP" in _ch_plain._no_streaming
+              and bool([c for c in _ch_calls if c[0] == _cdt.CARD_API]),
+              f"{_ch_qok} {str(_ch_qinfo)[:240]}")
+
+        _ch_calls.clear()
+        try:
+            _cdt.post_json_status = _ch_plain_post
+            _cdt.put_json_status = _ch_plain_post
+            _ch_q2ok, _ch_q2info = _ch_plain.send_card(_ch_cmsg, "卡片正文2")
+        finally:
+            _cdt.post_json_status = _ch_real_post
+            _cdt.put_json_status = _ch_real_put
+        check("记下来之后：**一个收尾请求都不发**（只投放一阶段）",
+              _ch_q2ok is True
+              and len([c for c in _ch_calls if c[0] == _cdt.CARD_API]) == 1
               and not [c for c in _ch_calls if c[0] == _cdt.CARD_STREAM_API],
               str([c[0].rsplit("/", 1)[-1] for c in _ch_calls]))
+
+        # 反向：401 / 5xx **不能**被当成「模版不吃流式」—— 那是 token 过期 / 平台抖动。
+        # 记错了，一张好用的 AI 卡片会此后永久走一阶段（卡永远转圈）。
+        _ch_tok = _cdt.DingTalk("dingtalk",
+                                {"client_id": "cid", "client_secret": "sec",
+                                 "card_mode": True, "card_template_id": "tpl401"})
+        _ch_tok.access_token = lambda: "TOKEN-1"
+
+        def _ch_401_post(url, payload=None, **kw):
+            _ch_calls.append((url, payload, kw.get("headers") or {}))
+            if url == _cdt.CARD_STREAM_API:
+                return 401, '{"code":"InvalidAuthentication"}'
+            return 200, "{}"
+
+        _ch_calls.clear()
+        try:
+            _cdt.post_json_status = _ch_401_post
+            _cdt.put_json_status = _ch_401_post
+            _ch_tokok, _ch_tokinfo = _ch_tok.send_card(_ch_cmsg, "卡片正文")
+        finally:
+            _cdt.post_json_status = _ch_real_post
+            _cdt.put_json_status = _ch_real_put
+        check("收尾 401（token 过期）→ 说没送到（sent=0），但**不**记成「模版不吃流式」",
+              _ch_tokok is False and int(_ch_tokinfo.get("sent") or 0) == 0
+              and "tpl401" not in _ch_tok._no_streaming,
+              f"{_ch_tokok} {str(_ch_tokinfo)[:200]}")
 
         # 第79轮：**中间态**。用户原话「最终渲染是正常的，但似乎没有收到『处理中』
         # 这个状态」—— 原来卡片是**生成完之后**才一次投出去的：人先看到一片空白，
@@ -1706,37 +1780,36 @@ def _run() -> int:
               _ch_fpok is False and "投放失败" in str(_ch_fpinfo.get("error") or "")
               and "_card_track" not in _ch_fmsg, str(_ch_fpinfo)[:200])
 
-        # 开关关掉：一个请求都不发。
-        _ch_noprog = _cdt.DingTalk("dingtalk",
-                                   {"client_id": "cid", "client_secret": "sec",
-                                    "card_mode": True, "card_template_id": "tpl9",
-                                    "card_progress": False})
-        _ch_noprog.access_token = lambda: "TOKEN-1"
+        # 文字模式：没有中间态这条路（一个请求都不发，且说清是 skipped、不是失败）。
+        _ch_plainmode = _cdt.DingTalk("dingtalk",
+                                      {"client_id": "cid", "client_secret": "sec",
+                                       "card_template_id": "tpl9"})
+        _ch_plainmode.access_token = lambda: "TOKEN-1"
         _ch_calls.clear()
         try:
             _cdt.post_json_status = _ch_fake_post
             _cdt.put_json_status = _ch_fake_post
-            _ch_npok, _ch_npinfo = _ch_noprog.send_progress(dict(_ch_cmsg))
+            _ch_npok, _ch_npinfo = _ch_plainmode.send_progress(dict(_ch_cmsg))
         finally:
             _cdt.post_json_status = _ch_real_post
             _cdt.put_json_status = _ch_real_put
-        check("「先投处理中」可以关 → 一个请求都不发，且说清是 skipped（不是失败）",
+        check("文字模式（card_mode 关）→ 一个请求都不发，且说清是 skipped（不是失败）",
               _ch_npok is False and not _ch_calls
               and bool(_ch_npinfo.get("skipped")), str(_ch_npinfo)[:200])
 
-        # 普通卡片模版（收尾关着）：**不许**投占位卡 —— 投了没人收尾，会永远转圈。
-        _ch_nofin.access_token = lambda: "TOKEN-1"
+        # 已知不吃流式的模版：**不许**投占位卡 —— 投了没人收尾，会永远转圈。
         _ch_calls.clear()
         try:
             _cdt.post_json_status = _ch_fake_post
             _cdt.put_json_status = _ch_fake_post
-            _ch_nfpok, _ch_nfpinfo = _ch_nofin.send_progress(dict(_ch_cmsg))
+            _ch_nfpok, _ch_nfpinfo = _ch_plain.send_progress(dict(_ch_cmsg))
         finally:
             _cdt.post_json_status = _ch_real_post
             _cdt.put_json_status = _ch_real_put
-        check("收尾关着（普通卡片模版）→ 不投占位卡（投了没人收，那张卡永远转圈）",
+        check("已知不吃流式的模版 → 不投占位卡（投了没人收，那张卡永远转圈）",
               _ch_nfpok is False and not _ch_calls
-              and bool(_ch_nfpinfo.get("skipped")), str(_ch_nfpinfo)[:200])
+              and "流式" in str(_ch_nfpinfo.get("skipped") or ""),
+              str(_ch_nfpinfo)[:200])
 
         # ---- 4) 微信：iLink 的几处硬形状
         _ch_w1 = _cwc.parse_inbound({"message_type": 1, "from_user_id": "u1",

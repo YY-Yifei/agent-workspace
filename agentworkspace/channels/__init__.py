@@ -259,14 +259,12 @@ class Manager:
                 "title": config.CHANNELS[name]["label"],
                 "enabled": bool(one.get("enabled")),
                 "at_only": bool(one.get("at_only", config.DEFAULT_AT_ONLY)),
-                # 卡片那两格：**支持的频道才有**（微信没有卡片这条路）。
+                # 卡片这条路：**支持的频道才有**（微信没有卡片这条路）。
+                # 只报「开没开卡片」—— 「投放后收尾」「先投一张处理中」是 card 模式
+                # 的一部分、不是设置（第80轮用户拍板），所以一个开关值都不下发。
                 "supports_card": config.supports_card(name),
                 "card_mode": bool(one.get("card_mode")) if config.supports_card(name)
                 else False,
-                "card_finalize": (bool(one.get("card_finalize", True))
-                                  if config.supports_card(name) else False),
-                "card_progress": (bool(one.get("card_progress", True))
-                                  if config.supports_card(name) else False),
                 "pid": str(one.get("pid") or config.DEFAULT_PID),
                 "configured": config.configured(name, one),
                 "missing": config.missing(name, one),

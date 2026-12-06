@@ -397,6 +397,9 @@ class DingTalk(Channel):
         self._token = ""
         self._token_at = 0.0
         self._token_lock = threading.Lock()
+        # 已知「不吃流式」的卡片模版（键 = 模版 ID）。**没人配它** —— 第一次被平台
+        # 拒就记住，此后对这个模版只做一阶段投放（见 ``_forget_streaming``）。
+        self._no_streaming: set = set()
 
     @property
     def ready(self) -> bool:
@@ -409,24 +412,33 @@ class DingTalk(Channel):
         return self.option_bool("card_mode", False)
 
     @property
-    def card_finalize(self) -> bool:
-        """投放之后**要不要收尾**（默认要）。
+    def _streaming(self) -> bool:
+        """这个模版吃不吃「流式收尾」—— **没人配，第一次被拒就自己记住**。
 
-        默认**开**：AI 卡片的第二步不是可选项 —— 不做，那张卡在钉钉里永远「处理中」。
-        它是独立一格，因为「普通卡片模版」用不上流式：那种模版投出去就是最终态，
-        多推一帧收尾不但没用，还可能被平台拒（那时整条回话会白退回文字）。
+        钉钉有两种模版：AI 互动卡片（投出去是流式态，必须再推一帧收尾，正文才显出来）
+        和普通卡片（投出去就是最终态）。这件事**不进设置**：人对「我的模版是哪一种」
+        没有可靠判断，而平台**被拒**这件事本身就是判据。第80轮用户拍板：
+        「投放后收尾、先投一张应该是默认行为，不需放到设置」。
         """
-        return self.option_bool("card_finalize", True)
+        return self.card_template_id not in self._no_streaming
 
-    @property
-    def card_progress(self) -> bool:
-        """回话之前**先投一张「处理中」的卡**（默认要）。
+    def _forget_streaming(self, status: Any) -> bool:
+        """收尾被拒 → 记下「这个模版不吃流式」；返回**是不是因为模版**被拒的。
 
-        只在 **AI 卡片**这条路成立：它投出去天生是流式态，正文可以后面再盖。
-        普通卡片模版投出去就是最终态 —— 先投一张「处理中」会**留在那里没人收尾**，
-        所以 ``send_progress`` 还要求 ``card_finalize`` 开着。
+        只认 400 / 403 / 404：模版 ID 不对、这个 ID 不是 AI 卡片、没开通卡片能力。
+        401 是 accessToken 过期、5xx 是平台抖动 —— 把它们记成「模版不支持」，会让
+        一张好用的 AI 卡片此后永久走一阶段（永远转圈）。判据要能自证，猜的不算。
         """
-        return self.option_bool("card_progress", True)
+        try:
+            code = int(status or 0)
+        except (TypeError, ValueError):
+            code = 0
+        if code in (400, 403, 404):
+            self._no_streaming.add(self.card_template_id)
+            self.log.warning("卡片收尾被拒（HTTP %s）：把模版 %s 记成「不吃流式」，"
+                             "此后只投一阶段", code, self.card_template_id)
+            return True
+        return False
 
     @property
     def card_template_id(self) -> str:
@@ -803,12 +815,15 @@ class DingTalk(Channel):
         一张完整答案。现在换成两阶段 —— 这里只投放（content 是占位文案），
         收尾交给 ``send_card``：它认 ``msg["_card_track"]``，把同一张卡盖成正文。
 
-        什么时候不做：``card_mode`` / ``card_finalize`` / ``card_progress`` 有一个
-        没开就不做 —— 普通卡片模版没有流式态，投一张「处理中」的卡只会留在那里
-        没人收尾。失败也只是「这一声没发出来」，不影响后面的回答。
+        **没有开关**（第80轮用户拍板）：card 模式开着就先投一张 —— 中间态是这件事
+        的一部分，不是一个人要答的选项。唯一不做的情况是「这个模版已经证明不吃流式」
+        （普通卡片模版投出去就是最终态，先投一张「处理中」会留在那里没人收尾）。
+        投不出去也只是「这一声没发出来」，不影响后面的回答。
         """
-        if not (self.card_mode and self.card_finalize and self.card_progress):
-            return False, {"skipped": "这条路没有「处理中」的中间态"}
+        if not self.card_mode:
+            return False, {"skipped": "文字模式没有「处理中」这条路"}
+        if not self._streaming:
+            return False, {"skipped": "这个模版不吃流式，投「处理中」会永远转圈"}
         if not isinstance(msg, dict):
             return False, {"error": "消息不是 dict，记不住那张卡"}
         ok, info = self._deliver_card(msg, text or CARD_PENDING)
@@ -881,6 +896,9 @@ class DingTalk(Channel):
         ``PUT /v1.0/card/streaming`` 收尾（``isFull`` + ``isFinalize``）。少了第二步，
         AI 卡片在钉钉客户端里**永远停在「处理中」** —— 正文等于没送到人手里。
 
+        **两步都不是开关**（第80轮用户拍板）。普通卡片模版用不上流式这件事由平台
+        自己说：收尾被拒就记进 ``_no_streaming``，此后对它只做一阶段投放。
+
         **如果这张卡已经被 ``send_progress`` 投出去了**（``msg["_card_track"]``），
         这里不再投第二张：直接对那张卡收尾，把「处理中…」盖成正文。人看到的是
         同一张卡在长大，而不是先空白、再凭空冒出第二张。超长正文照旧分块 ——
@@ -913,15 +931,18 @@ class DingTalk(Channel):
             if pending:
                 track, pending = pending, ""
                 info = {"track": track, "reused": True}
-                if self.card_finalize:
-                    ok, fin = self._finalize_card(track, chunk, token)
-                    info["finalize"] = fin
-                    if not ok:
-                        why = f"卡片收尾失败 HTTP {fin.get('http')}"
-                        self.log.warning("%s（%s）", why,
-                                         str(fin.get("body") or "")[:200])
-                        # `sent` 停在 start：这一块不算送出去，正文整块退回文字。
-                        return False, {**info, "sent": start, "error": why}
+                # 占位卡里只有「处理中」：收不了尾就等于正文没送到人手里，
+                # 所以这一步**不能省**，也不能当成功。
+                ok, fin = self._finalize_card(track, chunk, token)
+                info["finalize"] = fin
+                if not ok:
+                    why = f"卡片收尾失败 HTTP {fin.get('http')}"
+                    self.log.warning("%s（%s）", why,
+                                     str(fin.get("body") or "")[:200])
+                    # 被拒的理由要是「模版不吃流式」，记下来 —— 下一轮不再投占位卡。
+                    info["no_streaming"] = self._forget_streaming(fin.get("http"))
+                    # `sent` 停在 start：这一块不算送出去，正文整块退回文字。
+                    return False, {**info, "sent": start, "error": why}
                 info["sent"] = start + len(chunk)
                 continue
             # outTrackId 是两步之间**唯一的把手**：收尾认的就是它。
@@ -936,16 +957,22 @@ class DingTalk(Channel):
             # 200 + {"success": false} 也是失败：状态码只说「请求收到了」。
             if status not in (200, 201, 204) or _refused(raw):
                 return False, {**info, "error": f"卡片投放失败 HTTP {status}"}
-            if self.card_finalize:
+            # 这一步**不是可选项**：AI 卡片的正文要等收尾帧才显出来。
+            # 但平台若明确说这个模版不吃流式（400/403/404），那是普通卡片模版 ——
+            # 正文这次**已经**随投放进去了（投出去就是最终态），记下来、按送到了算，
+            # **不**退回文字（那会让人看见两遍同一段话）。此后对它只投一阶段。
+            if self._streaming:
                 ok, fin = self._finalize_card(track, chunk, token)
                 info["finalize"] = fin
                 if not ok:
                     why = f"卡片收尾失败 HTTP {fin.get('http')}"
                     self.log.warning("%s（%s）", why,
                                      str(fin.get("body") or "")[:200])
-                    # `sent` 停在 start：这一块不算送出去，正文整块退回文字。
-                    # 一张永远转圈的卡 + 一句「处理中」，比一句朴素的白底黑字糟得多。
-                    return False, {**info, "error": why}
+                    if not self._forget_streaming(fin.get("http")):
+                        # 不是「模版不吃流式」能解释的失败 → 这张卡还可能在转圈，
+                        # 不能对上层说成功（`sent` 停在 start，正文整块退回文字）。
+                        return False, {**info, "error": why}
+                    info["no_streaming"] = True
             info["sent"] = start + len(chunk)
         return True, info
 

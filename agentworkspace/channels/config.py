@@ -50,11 +50,7 @@ CHANNELS: dict[str, dict] = {
         # 「退回文字」，是「发不出去」—— 所以它算「还没配齐」，频道不起。
         "requires_when": {"card_mode": ("card_template_id",)},
         # 布尔开关（与字段表分开：它们没有「取值」，只有开/关）。
-        "switches": ("enabled", "at_only", "card_mode", "card_finalize",
-                      "card_progress"),
-        # 开关的默认值：**没写就是关**（新能力不改变老用户看到的东西）。
-        # `card_finalize` 是例外 —— 见 `save` 里那段注释。
-        "switch_defaults": {"card_finalize": True, "card_progress": True},
+        "switches": ("enabled", "at_only", "card_mode"),
         "supports_card": True,
         "login": False,
         "room_note": "群里 @ 它才回（钉钉报文的 isInAtList 就是这条判据）。",
@@ -74,6 +70,11 @@ CHANNELS: dict[str, dict] = {
 NAMES = tuple(CHANNELS)
 DEFAULT_PID = "assistant"          # 拍板：绑小助理
 DEFAULT_AT_ONLY = True             # 拍板：群里 @ 才回
+
+#: 已退役的开关：**曾经**是设置项，第80轮起内建（用户拍板「不需放到设置」）。
+#: 名字留在这里的唯一理由，是能一处剥掉旧 ``config.json`` 里残留的值 ——
+#: 没人读的键不等于无害：它会让下一个人以为「关了它有用」。
+RETIRED = ("card_finalize", "card_progress")
 
 
 class BadChannel(ValueError):
@@ -154,6 +155,10 @@ def load(root: Path) -> dict:
     for name in NAMES:
         one = raw.get(name)
         out[name] = dict(one) if isinstance(one, dict) else {}
+        # 退役开关在这一层就剥掉：运行时读到的配置里**根本没有这两个键** ——
+        # 旧 config.json 里还写着 ``card_finalize: false`` 也不可能再改变行为。
+        for key in RETIRED:
+            out[name].pop(key, None)
     return out
 
 
@@ -183,12 +188,12 @@ def save(root: Path, name: str, raw) -> dict:
         merged["enabled"] = False
     merged.setdefault("at_only", DEFAULT_AT_ONLY)
     # 其余开关（card_mode 之类）默认**关** —— 新能力不改变老用户看到的东西。
-    # 例外写进 ``switch_defaults``：``card_finalize`` 默认**开**。它只在 card 模式下
-    # 有意义，而 card 模式本身默认关 —— 「老用户看不到差别」已由上面那条保证。
-    _defaults = spec.get("switch_defaults") or {}
     for key in spec.get("switches", ()):
         if key not in ("enabled", "at_only"):
-            merged.setdefault(key, _defaults.get(key, False))
+            merged.setdefault(key, False)
+    # 退役的开关不上盘：留着一个没人读的值，只会让看 config.json 的人以为它还有效。
+    for key in RETIRED:
+        merged.pop(key, None)
     merged.setdefault("pid", DEFAULT_PID)
     channels[name] = merged
     cfg["channels"] = channels
@@ -269,9 +274,7 @@ def public_one(name: str, one: dict) -> dict:
         "at_only": bool(one.get("at_only", DEFAULT_AT_ONLY)),
         "supports_card": bool(spec.get("supports_card")),
         "card_mode": bool(one.get("card_mode")) if spec.get("supports_card") else False,
-        # 收尾默认**开**（没写进配置也算开）—— 缺了它 AI 卡片永远「处理中」。
-        "card_finalize": (bool(one.get("card_finalize", True))
-                          if spec.get("supports_card") else False),
+        # 「投放后收尾」「先投一张处理中」**不在这里**：它们不是配置（第80轮）。
         "pid": str(one.get("pid") or DEFAULT_PID),
         "configured": configured(name, one),
         "missing": missing(name, one),

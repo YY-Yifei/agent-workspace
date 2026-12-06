@@ -564,10 +564,6 @@
       群里 @ 才回（不 @ 就不说话）</label>
     <label class="chk" id="chcardwrap" for="chcard" hidden><input type="checkbox" id="chcard">
       用卡片回话（card 模式：钉钉里排版更好看，要多填一个「卡片模版 ID」）</label>
-    <label class="chk" id="chcfinalwrap" for="chcfinal" hidden><input type="checkbox" id="chcfinal">
-      投放后收尾（AI 卡片必须收尾，否则钉钉里那张卡一直停在「处理中」；普通卡片可关）</label>
-    <label class="chk" id="chcprogwrap" for="chcprog" hidden><input type="checkbox" id="chcprog">
-      先投一张「处理中」卡片（消息一到就有反馈，回答好了再变成正文）</label>
     <div class="chqr" id="chqr" hidden>
       <button type="button" id="chlogin">扫码绑定</button>
       <div class="qrwrap" id="qrwrap" hidden>
@@ -2269,14 +2265,10 @@ function openChannel(name) {
   if (cardWrap) {
     cardWrap.hidden = !f.supports_card;
     $('#chcard').checked = !!st.card_mode;
-    /* 收尾那一格与卡片模式同处，但**独立**：普通卡片模版用不上流式，可以关掉
-       （关掉就不发第二个请求）。默认开 —— 不做它，AI 卡片永远转圈。 */
-    $('#chcfinalwrap').hidden = !f.supports_card;
-    $('#chcfinal').checked = st.card_finalize !== false;
-    /* 「处理中」那一格：消息一到就先投一张占位卡，回答好了再收尾成正文。
-       它默认开，但只在 AI 卡片（要收尾）那条路上真正生效。 */
-    $('#chcprogwrap').hidden = !f.supports_card;
-    $('#chcprog').checked = st.card_progress !== false;
+    /* 「投放后收尾」「先投一张处理中」**不在界面上**（第80轮用户拍板）：它们是
+       card 模式的一部分，不是偏好 —— 少了中间态是「发完一片空白」，少了收尾是
+       「永远转圈」，两个都不是人该被问的事。普通卡片模版用不上流式这件事，
+       由平台在被拒时告诉我们（见 channels/dingtalk.py 的 _forget_streaming）。 */
   }
   const keys = Object.keys(f.fields || {});
   const secretKeys = f.secret_keys || [];
@@ -2335,8 +2327,6 @@ async function saveChannel(e) {
      但一个「点了没反应」的勾选框本身就该从界面上消失。 */
   if (f.supports_card) {
     body.card_mode = $('#chcard').checked;
-    body.card_finalize = $('#chcfinal').checked;
-    body.card_progress = $('#chcprog').checked;
   }
   for (const inp of $('#chfields').querySelectorAll('input[data-k]')) {
     const v = inp.value.trim();
