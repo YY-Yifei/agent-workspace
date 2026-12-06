@@ -237,6 +237,10 @@ class Manager:
             changed = st.need_login(note=error)
         elif kind == "expired":
             changed = st.expired(note=error)
+        elif kind == "alive":
+            # 长连接的活证据（收到字节）：**只刷新鲜度**，不推相位 ——
+            # 见 state.State.alive 的注释。
+            changed = st.alive()
         else:
             changed = st.fail(error or "连接失败", detail)
         if changed:

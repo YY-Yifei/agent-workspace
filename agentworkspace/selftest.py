@@ -1211,6 +1211,64 @@ def _run() -> int:
         check("一般失败 → 重连中，且给出退避秒数（不是立刻重试）",
               _ch_ws.phase == _cst.BACKOFF and _ch_ws.next_retry_in() >= 0, "")
 
+        # ---- 2c) 长连接的「活证据」：收到字节，不是「我们发出去了」（第77轮）
+        # 事故（用户报「本地起了 8887，看起来一直卡在处理中」）：他的机器上连着回了
+        # 两轮之后什么都没发，5 分钟一到，设置页那一行就变成
+        # 「连接中 · 太久没有收到平台的消息（超过 300 秒），正在确认它还在不在」——
+        # 而那条 wss 一个字节都没掉（netstat 里还 ESTABLISHED）。
+        # 根因：`tick()` 那条保鲜期是给**轮询类**频道写的（state.STALE 的注释
+        # 自己就这么说），却被无条件套在长连接上；而钉钉的 `last_ok` 只在
+        # 「握手 / 发成功」时刷新 —— 收消息不刷、心跳（pong 被 recv_text 吞掉）
+        # 更刷不到。于是「健康但安静」被读成了「大概死了」。
+        import time as _ctime
+        from .channels import ws as _cws
+
+        _ws_obj = _cws.WebSocket("ws://127.0.0.1:1/")
+        check("ws 刚建好 → idle_for 从 0 起算（新鲜度从建连那一刻开始）",
+              _ws_obj.idle_for < 1.0, str(_ws_obj.idle_for))
+        _ws_obj._last_rx = _ctime.monotonic() - 42.0
+        check("收到过字节之后 idle_for 才会变老 —— 判据在 socket 上，不在我们的发送里",
+              41.0 <= _ws_obj.idle_for <= 43.0, str(_ws_obj.idle_for))
+
+        _ch_live = _cst.State("dingtalk")
+        _ch_live.configure(ready=True, enabled=True)
+        _ch_live.ok()
+        _ch_live.last_ok = _ctime.time() - (_cst.STALE + 1)
+        check("真安静超过 STALE → 降级成连接中（兜底判据还在，没被删掉）",
+              _ch_live.tick() is True and _ch_live.phase == _cst.CONNECTING, _ch_live.phase)
+        check("降级之后又收到一帧 → 相位跟着事实回到已连接（有去路就得有回路）",
+              _ch_live.alive() is True and _ch_live.phase == _cst.ONLINE, _ch_live.phase)
+        check("同一条健康连接连续收到帧 → 只刷时间、不算变化（否则设置页那行会一直震）",
+              _ch_live.alive() is False and _ch_live.phase == _cst.ONLINE, "")
+        check("刷新的就是 last_ok（界面那行「上次成功」指着它）",
+              _ctime.time() - _ch_live.last_ok < 2.0, str(_ch_live.last_ok))
+
+        # 心跳那一路：健康就报活 + ping；静默太久就**真关掉**让 run() 重连。
+        class _FakeBeatWs:
+            def __init__(self, idle: float) -> None:
+                self.idle_for = idle
+                self.pings = 0
+                self.closed = False
+
+            def ping(self) -> None:
+                self.pings += 1
+
+            def close(self) -> None:
+                self.closed = True
+
+        _ch_beat = _cdt.DingTalk("dingtalk", {"client_id": "a", "client_secret": "b"})
+        _beat_kinds: list = []
+        _ch_beat._on_state = lambda kind, error="", detail=None: _beat_kinds.append(kind)
+        _beat_ok = _FakeBeatWs(12.0)
+        check("连接健康 → 保活做两件事：报一次「活着」+ ping 一次",
+              _ch_beat._beat(_beat_ok) is True and _beat_ok.pings == 1
+              and _beat_kinds == ["alive"] and not _beat_ok.closed, str(_beat_kinds))
+        _beat_dead = _FakeBeatWs(_cst.STALE + 1)
+        check("静默超过 STALE → 关掉这条连接（以前这里只 return，"
+              "半死连接永远没人管，「断了自己会退避」是句空话）",
+              _ch_beat._beat(_beat_dead) is False and _beat_dead.closed
+              and _beat_dead.pings == 0, str(_beat_dead.closed))
+
         # ---- 2b) 进度 ≠ 错误（第75轮：微信永远停在「正在拿二维码」）
         # 两件事混在一个字段里就会出这种事故：`error` 在界面上是「出错了」（标红、
         # #chmsg 用 bad 类），而扫码那一路把它当进度用。前端把「error 非空」当失败

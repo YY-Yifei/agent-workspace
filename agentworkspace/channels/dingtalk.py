@@ -53,6 +53,7 @@ from urllib.parse import quote_plus, urlsplit
 from .base import Channel
 from . import assets as assetsmod
 from .net import HttpError, get_bytes, post_json, post_json_status
+from .state import STALE
 from .ws import WebSocket, WebSocketError
 
 OPEN_API = "https://api.dingtalk.com"
@@ -602,6 +603,9 @@ class DingTalk(Channel):
             raw = ws.recv_text()
             if raw is None:
                 return
+            # 收到一条真消息也是活证据（心跳那条在 _beat 里报 ——
+            # pong 被 recv_text 吞掉，读循环根本看不见它）。
+            self.state("alive")
             try:
                 frame = json.loads(raw)
             except json.JSONDecodeError:
@@ -614,6 +618,33 @@ class DingTalk(Channel):
             except Exception as exc:             # noqa: BLE001 - 单帧出错不该拖垮连接
                 self.log.warning("处理帧失败：%s", exc)
 
+    def _beat(self, ws: WebSocket) -> bool:
+        """一次保活：还活着就 ping 一次、报一次活证据；安静太久就关掉它。
+
+        判据是**收到过字节**（``ws.idle_for``），不是「我们发出去了」：
+        钉钉的健康连接每 30 秒就有一次 ping/pong，而 pong 在 ``recv_text`` 里
+        被吞掉、读循环看不见 —— 所以活证据只能问 socket。
+
+        Returns:
+            True = 这条连接还能用；False = 已经关掉，等 ``run()`` 重连。
+
+        为什么静默久了要**关连接**：以前这里只 ``return``，于是半死的连接
+        （对端不关、我们也不重连）会一直挂着，状态行还得靠 ``tick()`` 那条
+        300 秒兜底去猜 —— 而那条兜底本该只给轮询类频道用（见 state.STALE）。
+        现在把「断了自己会退避」这句话变成真的：关掉它，run() 那一圈就重连。
+        """
+        if float(getattr(ws, "idle_for", 0.0) or 0.0) >= STALE:
+            self.log.warning("超过 %d 秒没从钉钉收到任何字节，"
+                             "关掉这条连接让它重连", int(STALE))
+            try:
+                ws.close()
+            except Exception:                # noqa: BLE001 - 关不掉也要重连
+                pass
+            return False
+        self.state("alive")                  # 收到过东西 = 现在还在
+        ws.ping()
+        return True
+
     def _start_keepalive(self, ws: WebSocket) -> None:
         """定期发 ping：让 NAT / 服务端的空闲连接不被掐断。"""
         self._ping_stop = threading.Event()
@@ -622,7 +653,8 @@ class DingTalk(Channel):
         def _loop() -> None:
             while not stop.wait(30.0):
                 try:
-                    ws.ping()
+                    if not self._beat(ws):
+                        return
                 except Exception:                # noqa: BLE001
                     return
 

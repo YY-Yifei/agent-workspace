@@ -18,6 +18,7 @@ import socket
 import ssl
 import struct
 import threading
+import time
 from typing import Optional
 from urllib.parse import urlparse
 
@@ -53,6 +54,9 @@ class WebSocket:
         self._buf = bytearray()
         self._send_lock = threading.Lock()
         self._closed = False
+        #: 最后一次**收到字节**的单调时刻。半死连接的唯一证据：
+        #: 对端不关、我们也不发，只有「它还回不回应」这一个事实。
+        self._last_rx = time.monotonic()
 
     # --- 连接 ---------------------------------------------------------
     def connect(self) -> None:
@@ -103,6 +107,7 @@ class WebSocket:
         self._sock = sock
         self._buf = bytearray(rest)
         self._closed = False
+        self._last_rx = time.monotonic()
         sock.settimeout(self.read_timeout)
 
     # --- 关闭 ---------------------------------------------------------
@@ -128,6 +133,16 @@ class WebSocket:
     @property
     def closed(self) -> bool:
         return self._closed or self._sock is None
+
+    @property
+    def idle_for(self) -> float:
+        """多久没从对端收到任何字节（含 ping/pong）。
+
+        为什么问 socket 而不是问消息：``recv_text()`` 把 ping/pong 都吞掉了，
+        一条健康但没人说话的长连接可以半小时不返回一条消息 —— 而它每 30 秒
+        就有一次心跳字节。**活证据只能在这一层**，再往上就看不见了。
+        """
+        return time.monotonic() - self._last_rx
 
     # --- 收发 ---------------------------------------------------------
     def send_text(self, text: str) -> None:
@@ -198,6 +213,7 @@ class WebSocket:
             if not chunk:
                 self._closed = True
                 raise WebSocketError("连接被对端关闭")
+            self._last_rx = time.monotonic()   # 收到字节 = 这条连接现在还在
             self._buf.extend(chunk)
         out = bytes(self._buf[:n])
         del self._buf[:n]

@@ -146,6 +146,22 @@ class State:
         self.retries = 0
         return self._to(ONLINE)
 
+    def alive(self) -> bool:
+        """收到过东西 = 这条**长连接**现在还在（钉钉唯一的活证据）。
+
+        为什么与 ``ok()`` 分开：``ok()`` 是「一次成功往返」，会推相位、会发事件；
+        而心跳每 30 秒就有一次，每次都推一遍就成了「状态不断震动的一条线」
+        （见 web/index.html 的 onChannelState）。所以这里只刷时间。
+
+        但**相位也得跟着事实回来**：``tick()`` 把 online 降成 connecting 之后，
+        若只刷时间不改相位，那条频道就永远显示「连接中」—— 降级有去路、没回路。
+        而收到帧只可能发生在一条已经建好的连接上，所以 connecting → online 安全。
+        """
+        self.last_ok = time.time()
+        if self.phase == CONNECTING:
+            return self._to(ONLINE)
+        return False
+
     def need_login(self, note: str = "") -> bool:
         """还没绑定（扫码类）。不是错，是「等人扫一下」。
 
