@@ -564,6 +564,8 @@
       群里 @ 才回（不 @ 就不说话）</label>
     <label class="chk" id="chcardwrap" for="chcard" hidden><input type="checkbox" id="chcard">
       用卡片回话（card 模式：钉钉里排版更好看，要多填一个「卡片模版 ID」）</label>
+    <label class="chk" id="chcfinalwrap" for="chcfinal" hidden><input type="checkbox" id="chcfinal">
+      投放后收尾（AI 卡片必须收尾，否则钉钉里那张卡一直停在「处理中」；普通卡片可关）</label>
     <div class="chqr" id="chqr" hidden>
       <button type="button" id="chlogin">扫码绑定</button>
       <div class="qrwrap" id="qrwrap" hidden>
@@ -2265,6 +2267,10 @@ function openChannel(name) {
   if (cardWrap) {
     cardWrap.hidden = !f.supports_card;
     $('#chcard').checked = !!st.card_mode;
+    /* 收尾那一格与卡片模式同处，但**独立**：普通卡片模版用不上流式，可以关掉
+       （关掉就不发第二个请求）。默认开 —— 不做它，AI 卡片永远转圈。 */
+    $('#chcfinalwrap').hidden = !f.supports_card;
+    $('#chcfinal').checked = st.card_finalize !== false;
   }
   const keys = Object.keys(f.fields || {});
   const secretKeys = f.secret_keys || [];
@@ -2321,7 +2327,10 @@ async function saveChannel(e) {
                  at_only: $('#chatonly').checked };
   /* 只有支持的频道才写这一格：不支持的频道写了服务端也会丢（那里只收白名单键），
      但一个「点了没反应」的勾选框本身就该从界面上消失。 */
-  if (f.supports_card) body.card_mode = $('#chcard').checked;
+  if (f.supports_card) {
+    body.card_mode = $('#chcard').checked;
+    body.card_finalize = $('#chcfinal').checked;
+  }
   for (const inp of $('#chfields').querySelectorAll('input[data-k]')) {
     const v = inp.value.trim();
     if (v) body[inp.dataset.k] = v;      // 留空 = 不改（密文项永远留空）

@@ -263,6 +263,8 @@ class Manager:
                 "supports_card": config.supports_card(name),
                 "card_mode": bool(one.get("card_mode")) if config.supports_card(name)
                 else False,
+                "card_finalize": (bool(one.get("card_finalize", True))
+                                  if config.supports_card(name) else False),
                 "pid": str(one.get("pid") or config.DEFAULT_PID),
                 "configured": config.configured(name, one),
                 "missing": config.missing(name, one),

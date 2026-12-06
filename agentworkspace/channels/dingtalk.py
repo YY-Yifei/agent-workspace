@@ -24,11 +24,16 @@
 
   * 文字 —— ``sessionWebhook`` + ``msgtype: text``，按 4000 字分条。钉钉这条通道
     把 markdown 当**源码**显示（``**强调**``、``###`` 原样露出来），长回答不好看；
-  * 卡片 —— **card 模式**：走钉钉卡片开放平台（``card_1.0`` 的
-    ``/v1.0/card/instances/createAndDeliver``），正文整段绑到模版变量 ``content``，
-    卡片宽度默认**自适应**。它要多填一样东西：**卡片模版 ID**（模版在钉钉卡片
-    平台建，货架上有现成的「AI 卡片」）。card 模式没填模版 ID ≠ 没配置好 ——
-    是**发不出去**，所以那条频道直接算「还没配齐」，不静默退回文字。
+  * 卡片 —— **card 模式**：走钉钉卡片开放平台（``card_1.0``），正文整段绑到
+    模版变量 ``content``，卡片宽度默认**自适应**。它要多填一样东西：**卡片模版 ID**
+    （模版在钉钉卡片平台建，货架上有现成的「AI 卡片」）。card 模式没填模版 ID
+    ≠ 没配置好 —— 是**发不出去**，所以那条频道直接算「还没配齐」，不静默退回文字。
+
+    **卡片是两步，不是一步**：``POST /v1.0/card/instances/createAndDeliver`` 只把卡
+    建出来投出去；对**AI 互动卡片**而言那一投天生是**流式态**（钉钉客户端里那张卡
+    显示「处理中」），必须再推一帧 ``PUT /v1.0/card/streaming``（``isFull`` +
+    ``isFinalize``）才算生成完。第76轮漏了第二步 —— 卡片于是永远停在「处理中」
+    （第78轮用户报的就是这个，而不是服务端卡住了）。
 
 **附件仍然发不了**（如实写在这里）：两样回话形态都只收文字/卡片。小助理在正文里
 点名的附件会在回答后面留一句「没有发送」，而不是让对面等一张永远不来的图。
@@ -52,7 +57,7 @@ from urllib.parse import quote_plus, urlsplit
 
 from .base import Channel
 from . import assets as assetsmod
-from .net import HttpError, get_bytes, post_json, post_json_status
+from .net import HttpError, get_bytes, post_json, post_json_status, put_json_status
 from .state import STALE
 from .ws import WebSocket, WebSocketError
 
@@ -76,6 +81,10 @@ TEXT_CHUNK = 4000
 #: 形状照 SDK 的 ``CreateAndDeliverRequest``：``cardTemplateId`` / ``outTrackId`` /
 #: ``cardData.cardParamMap`` / ``openSpaceId`` / 两个 *DeliverModel。
 CARD_API = f"{OPEN_API}/v1.0/card/instances/createAndDeliver"
+#: card 模式的**第二步**：流式收尾（``card_1.0`` 的 ``StreamingUpdate``）。
+#: 形状照 SDK 的 ``StreamingUpdateRequest``：``outTrackId`` / ``guid`` / ``key`` /
+#: ``content`` / ``isFull`` / ``isFinalize``。**动词是 PUT，不是 POST。**
+CARD_STREAM_API = f"{OPEN_API}/v1.0/card/streaming"
 #: 卡片模版里的变量名 —— **拍板：content**（正文整段绑到它上面）。
 CARD_KEY = "content"
 #: 卡片宽度**默认自适应**：模版里的 ``config`` 变量（``{"autoLayout": true}``）。
@@ -309,6 +318,44 @@ def card_body(text: str, *, template_id: str, track_id: str, space_id: str,
     return body
 
 
+def card_finalize_body(text: str, *, track_id: str, guid: str,
+                        key: str = CARD_KEY, final: bool = True) -> Dict[str, Any]:
+    """一次流式收尾的请求体 —— **纯函数**，形状直接被门钉住。
+
+    三个拍板：
+      * ``isFull: true`` —— **全量**覆盖，不是追加。我们不逐字推送，一次就把整段正文
+        盖上去；增量语义要求「每次只加新的一段」，那是另一条路（真流式），这里不需要。
+      * ``isFinalize: true`` —— 这才是「收尾」。缺了它，AI 卡片在钉钉客户端里永远
+        停在「处理中」。
+      * ``guid`` 一次一换 —— 钉钉拿它认「同一次流式会话」，复用会让两段被当成一段。
+
+    只有这六个键。``isError`` 也**刻意不填**：那是「这次生成失败了」的语义，与正常
+    收尾是两条相反的信号，填错就是告诉平台这张卡烂尾了。
+    """
+    return {
+        "outTrackId": str(track_id or ""),
+        "guid": str(guid or ""),
+        "key": str(key),
+        "content": str(text or ""),
+        "isFull": True,
+        "isFinalize": bool(final),
+    }
+
+
+def _refused(raw: str) -> bool:
+    """「HTTP 200 但业务说不」：回包里 ``success`` 为 false 就是没成。
+
+    钉钉卡片那两条接口的回包都是 ``{"success": bool, ...}``。状态码只说「请求收到了」，
+    200 + ``{"success": false}`` 照样一个像素都没投出去 —— 判成功要两样都齐。
+    不是 JSON 就交给状态码说了算（**不因此**把一次成功的发送判成失败）。
+    """
+    try:
+        thing = json.loads(str(raw or "") or "{}")
+    except ValueError:
+        return False
+    return isinstance(thing, dict) and thing.get("success") is False
+
+
 def parse_frame(frame: Dict[str, Any]) -> Optional[str]:
     """一帧 → ``"ack"``（要 ack）/ ``"disconnect"`` / ``"ignore"``。
 
@@ -356,6 +403,16 @@ class DingTalk(Channel):
     def card_mode(self) -> bool:
         """回话用卡片还是文字。默认文字 —— **额外支持**，不改老用户看到的东西。"""
         return self.option_bool("card_mode", False)
+
+    @property
+    def card_finalize(self) -> bool:
+        """投放之后**要不要收尾**（默认要）。
+
+        默认**开**：AI 卡片的第二步不是可选项 —— 不做，那张卡在钉钉里永远「处理中」。
+        它是独立一格，因为「普通卡片模版」用不上流式：那种模版投出去就是最终态，
+        多推一帧收尾不但没用，还可能被平台拒（那时整条回话会白退回文字）。
+        """
+        return self.option_bool("card_finalize", True)
 
     @property
     def card_template_id(self) -> str:
@@ -715,14 +772,33 @@ class DingTalk(Channel):
         # 界面上那句话只说「已改用文字」，查原因得能查到。
         return ok, {**info2, "card_error": why}
 
+    def _finalize_card(self, track_id: str, text: str,
+                       token: str) -> tuple[bool, Dict[str, Any]]:
+        """给一张刚投出去的卡**收尾** → ``(成了没成, 细节)``。
+
+        成功判据两样都要：HTTP 2xx **且** 回包里 ``success`` 不是 false。
+        ``guid`` 每次新起一份 —— 见 ``card_finalize_body`` 的注释。
+        """
+        payload = card_finalize_body(text, track_id=track_id,
+                                     guid=secrets.token_hex(8))
+        status, raw = put_json_status(
+            CARD_STREAM_API, payload,
+            headers={"x-acs-dingtalk-access-token": token})
+        info: Dict[str, Any] = {"http": status, "body": raw[:500]}
+        return (status in (200, 201, 204) and not _refused(raw)), info
+
     def send_card(self, msg: Dict[str, Any], text: str) -> tuple[bool, Dict[str, Any]]:
         """用 AI 卡片回那个会话 → ``(送到没送到, 细节)``。
 
-        card 模式的四条规矩：模版 ID 必须有；正文绑 ``content``；宽度默认自适应；
+        card 模式的几条规矩：模版 ID 必须有；正文绑 ``content``；宽度默认自适应；
         会话 id 从报文里取（群聊 ``openConversationId`` / 单聊发送者 ``userId``）。
 
-        失败时 ``info["sent"]`` 是**已经以卡片送出去的字数** —— 上层据此只把剩下的
-        退回文字，不重复。
+        **两步，不是一步**：先 ``createAndDeliver`` 把卡建出来投出去，再
+        ``PUT /v1.0/card/streaming`` 收尾（``isFull`` + ``isFinalize``）。少了第二步，
+        AI 卡片在钉钉客户端里**永远停在「处理中」** —— 正文等于没送到人手里。
+
+        失败时 ``info["sent"]`` 是**已经真的能被看见的字数** —— 上层据此只把剩下的
+        退回文字，不重复。收尾失败的那一块**不算送出去**：卡还在转圈，人看不见正文。
         """
         template = self.card_template_id
         if not template:
@@ -743,18 +819,29 @@ class DingTalk(Channel):
         info: Dict[str, Any] = {}
         for start in range(0, len(body), TEXT_CHUNK):
             chunk = body[start:start + TEXT_CHUNK]
+            # outTrackId 是两步之间**唯一的把手**：收尾认的就是它。
+            track = card_track_id(int(time.time() * 1000), secrets.token_hex(4))
             payload = card_body(
-                chunk, template_id=template,
-                track_id=card_track_id(int(time.time() * 1000), secrets.token_hex(4)),
+                chunk, template_id=template, track_id=track,
                 space_id=space, robot_code=self.robot_code, group=group)
             status, raw = post_json_status(
                 CARD_API, payload,
                 headers={"x-acs-dingtalk-access-token": token})
             info = {"http": status, "body": raw[:500], "sent": start}
-            if status in (200, 201, 204):
-                info["sent"] = start + len(chunk)
-                continue
-            return False, {**info, "error": f"卡片投放失败 HTTP {status}"}
+            # 200 + {"success": false} 也是失败：状态码只说「请求收到了」。
+            if status not in (200, 201, 204) or _refused(raw):
+                return False, {**info, "error": f"卡片投放失败 HTTP {status}"}
+            if self.card_finalize:
+                ok, fin = self._finalize_card(track, chunk, token)
+                info["finalize"] = fin
+                if not ok:
+                    why = f"卡片收尾失败 HTTP {fin.get('http')}"
+                    self.log.warning("%s（%s）", why,
+                                     str(fin.get("body") or "")[:200])
+                    # `sent` 停在 start：这一块不算送出去，正文整块退回文字。
+                    # 一张永远转圈的卡 + 一句「处理中」，比一句朴素的白底黑字糟得多。
+                    return False, {**info, "error": why}
+            info["sent"] = start + len(chunk)
         return True, info
 
     def _send_plain(self, msg: Dict[str, Any], text: str) -> tuple[bool, Dict[str, Any]]:

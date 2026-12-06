@@ -103,7 +103,8 @@ def post_json(url: str, payload: Optional[Dict[str, Any]] = None, **kwargs: Any)
 
 def post_json_status(url: str, payload: Optional[Dict[str, Any]] = None,
                      *, timeout: float = 15.0,
-                     headers: Optional[Dict[str, str]] = None) -> tuple[int, str]:
+                     headers: Optional[Dict[str, str]] = None,
+                     method: str = "POST") -> tuple[int, str]:
     """POST 一个 JSON，返回 `(状态码, 正文)` —— **非 2xx 不抛**。
 
     钉钉的 `sessionWebhook` 用状态码表达业务结果（过期 = 400 / 410，正文里通常带
@@ -112,6 +113,10 @@ def post_json_status(url: str, payload: Optional[Dict[str, Any]] = None,
 
     ``headers`` 是给开放平台那几条接口倒的：卡片接口认
     ``x-acs-dingtalk-access-token``，而不是 URL 上的 ticket。
+
+    动词由 ``method`` 决定：钉钉卡片那两条接口一条 POST（投放）、一条 PUT（流式
+    收尾），而 urllib 的动词只是 ``Request`` 的一个参数 —— 让业务代码各自去拼字符串，
+    等于把「这一步用哪个动词」散到第二、第三处，迟早点会漂。
     """
     body = json.dumps(payload or {}, ensure_ascii=False).encode("utf-8")
     hdrs: Dict[str, str] = {"Content-Type": "application/json",
@@ -119,7 +124,7 @@ def post_json_status(url: str, payload: Optional[Dict[str, Any]] = None,
                             "User-Agent": USER_AGENT}
     if headers:
         hdrs.update(headers)
-    req = urllib.request.Request(url, data=body, method="POST", headers=hdrs)
+    req = urllib.request.Request(url, data=body, method=method, headers=hdrs)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return getattr(resp, "status", 200), resp.read().decode("utf-8", "replace")
@@ -132,6 +137,18 @@ def post_json_status(url: str, payload: Optional[Dict[str, Any]] = None,
         return 0, str(exc.reason)
     except TimeoutError:
         return 0, "timeout"
+
+
+def put_json_status(url: str, payload: Optional[Dict[str, Any]] = None,
+                    *, timeout: float = 15.0,
+                    headers: Optional[Dict[str, str]] = None) -> tuple[int, str]:
+    """PUT 一个 JSON，语义与 :func:`post_json_status` **逐字相同**。
+
+    单独开一个入口，而不是让调用方传 ``method``：卡片那条「收尾」接口只有 PUT 这
+    一种写法，而它的失败判据与投放一模一样 —— 非 2xx **不抛**，失败当返回值交回来。
+    """
+    return post_json_status(url, payload, timeout=timeout, headers=headers,
+                            method="PUT")
 
 
 def _read_capped(resp, max_bytes: int) -> bytes:

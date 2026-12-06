@@ -50,7 +50,10 @@ CHANNELS: dict[str, dict] = {
         # 「退回文字」，是「发不出去」—— 所以它算「还没配齐」，频道不起。
         "requires_when": {"card_mode": ("card_template_id",)},
         # 布尔开关（与字段表分开：它们没有「取值」，只有开/关）。
-        "switches": ("enabled", "at_only", "card_mode"),
+        "switches": ("enabled", "at_only", "card_mode", "card_finalize"),
+        # 开关的默认值：**没写就是关**（新能力不改变老用户看到的东西）。
+        # `card_finalize` 是例外 —— 见 `save` 里那段注释。
+        "switch_defaults": {"card_finalize": True},
         "supports_card": True,
         "login": False,
         "room_note": "群里 @ 它才回（钉钉报文的 isInAtList 就是这条判据）。",
@@ -179,9 +182,12 @@ def save(root: Path, name: str, raw) -> dict:
         merged["enabled"] = False
     merged.setdefault("at_only", DEFAULT_AT_ONLY)
     # 其余开关（card_mode 之类）默认**关** —— 新能力不改变老用户看到的东西。
+    # 例外写进 ``switch_defaults``：``card_finalize`` 默认**开**。它只在 card 模式下
+    # 有意义，而 card 模式本身默认关 —— 「老用户看不到差别」已由上面那条保证。
+    _defaults = spec.get("switch_defaults") or {}
     for key in spec.get("switches", ()):
         if key not in ("enabled", "at_only"):
-            merged.setdefault(key, False)
+            merged.setdefault(key, _defaults.get(key, False))
     merged.setdefault("pid", DEFAULT_PID)
     channels[name] = merged
     cfg["channels"] = channels
@@ -262,6 +268,9 @@ def public_one(name: str, one: dict) -> dict:
         "at_only": bool(one.get("at_only", DEFAULT_AT_ONLY)),
         "supports_card": bool(spec.get("supports_card")),
         "card_mode": bool(one.get("card_mode")) if spec.get("supports_card") else False,
+        # 收尾默认**开**（没写进配置也算开）—— 缺了它 AI 卡片永远「处理中」。
+        "card_finalize": (bool(one.get("card_finalize", True))
+                          if spec.get("supports_card") else False),
         "pid": str(one.get("pid") or DEFAULT_PID),
         "configured": configured(name, one),
         "missing": missing(name, one),

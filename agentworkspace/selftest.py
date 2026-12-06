@@ -1365,6 +1365,10 @@ def _run() -> int:
         check("card_mode 默认关（「额外支持」不改变老用户看到的东西）",
               _ccfg.public_one("dingtalk", {}).get("card_mode") is False
               and _ccfg.public_one("dingtalk", {}).get("supports_card") is True, "")
+        check("收尾默认**开**（它只在 card 模式下有意义，而 card 模式默认关）",
+              _ccfg.public_one("dingtalk", {}).get("card_finalize") is True
+              and _ccfg.public_one("wechat", {}).get("card_finalize") is False,
+              str(_ccfg.public_one("dingtalk", {}).get("card_finalize")))
 
         _ch_sp_group = _cdt.card_space_id("room", "conv1", "u1")
         _ch_sp_user = _cdt.card_space_id("user", "conv1", "u1")
@@ -1407,13 +1411,35 @@ def _run() -> int:
               _cdt.card_track_id(1, "aa") != _cdt.card_track_id(1, "bb")
               and _cdt.card_track_id(1, "aa") != _cdt.card_track_id(2, "aa"), "")
 
+        # 第78轮：**收尾**。投放只把卡建出来；AI 卡片投出去是流式态（「处理中」），
+        # 必须再推一帧 isFinalize 才算生成完 —— 用户报的「一直停在处理中」就是这一步。
+        _ch_fb = _cdt.card_finalize_body("正文", track_id="trk1", guid="g1")
+        check("收尾报文只有那六个键（不多塞一个没验过的字段）",
+              sorted(_ch_fb) == sorted(["outTrackId", "guid", "key", "content",
+                                       "isFull", "isFinalize"]), str(sorted(_ch_fb)))
+        check("收尾：全量（isFull）+ 收尾（isFinalize），正文绑 content，认同一张卡",
+              _ch_fb["isFull"] is True and _ch_fb["isFinalize"] is True
+              and _ch_fb["content"] == "正文" and _ch_fb["key"] == _cdt.CARD_KEY
+              and _ch_fb["outTrackId"] == "trk1" and _ch_fb["guid"] == "g1",
+              str(_ch_fb))
+        check("收尾报文是 PUT /v1.0/card/streaming（SDK 里那条 StreamingUpdate）",
+              _cdt.CARD_STREAM_API == "https://api.dingtalk.com/v1.0/card/streaming",
+              _cdt.CARD_STREAM_API)
+        check("「HTTP 200 但 success:false」判成失败（状态码只说请求收到了）",
+              _cdt._refused('{"success":false}') is True
+              and _cdt._refused('{"success":true}') is False
+              and _cdt._refused("not-json") is False, "")
+
         # 真发一次：**只把网络那一层换掉**，报文与判据全是真的。
+        # 卡片这条路现在是**两步**（投放 + 收尾），POST 与 PUT 两条都要接管 ——
+        # 只换 POST 的话，收尾那条会真去连 api.dingtalk.com，门就成了会外发的东西。
         _ch_calls = []
         _ch_real_post = _cdt.post_json_status
+        _ch_real_put = _cdt.put_json_status
 
         def _ch_fake_post(url, payload=None, **kw):
             _ch_calls.append((url, payload, kw.get("headers") or {}))
-            if url == _cdt.CARD_API:
+            if url in (_cdt.CARD_API, _cdt.CARD_STREAM_API):
                 return 200, "{}"
             return 200, ""
 
@@ -1426,12 +1452,15 @@ def _run() -> int:
                     "reply_token": "https://hook/x", "peer_id": "conv9"}
         try:
             _cdt.post_json_status = _ch_fake_post
+            _cdt.put_json_status = _ch_fake_post
             _ch_cok, _ch_cinfo = _ch_cardch.send_text(_ch_cmsg, "卡片正文")
         finally:
             _cdt.post_json_status = _ch_real_post
+            _cdt.put_json_status = _ch_real_put
         _ch_cardurl = [c for c in _ch_calls if c[0] == _cdt.CARD_API]
+        _ch_streamurl = [c for c in _ch_calls if c[0] == _cdt.CARD_STREAM_API]
         check("card 模式下回话走卡片接口（不是 sessionWebhook 的 text）",
-              _ch_cok is True and len(_ch_calls) == 1 and bool(_ch_cardurl),
+              _ch_cok is True and len(_ch_calls) == 2 and bool(_ch_cardurl),
               f"{_ch_cok} {str(_ch_calls)[:240]}")
         check("卡片请求带 accessToken 头（这条接口不认 ticket）",
               bool(_ch_cardurl)
@@ -1443,15 +1472,48 @@ def _run() -> int:
               and (((_ch_cbody.get("cardData") or {}).get("cardParamMap"))
                    or {}).get("content") == "卡片正文", str(_ch_cbody)[:300])
 
+        check("投出去之后**还要收尾**（PUT /v1.0/card/streaming），且必须是第二步",
+              len(_ch_streamurl) == 1 and bool(_ch_cardurl)
+              and _ch_calls.index(_ch_cardurl[0]) < _ch_calls.index(_ch_streamurl[0]),
+              str([c[0].rsplit("/", 1)[-1] for c in _ch_calls]))
+        _ch_fin = (_ch_streamurl[0][1] if _ch_streamurl else {}) or {}
+        check("收尾报文：同一张卡（outTrackId）、同一段正文、全量 + 收尾",
+              _ch_fin.get("outTrackId") == _ch_cbody.get("outTrackId")
+              and _ch_fin.get("key") == _cdt.CARD_KEY
+              and _ch_fin.get("content") == "卡片正文"
+              and _ch_fin.get("isFull") is True
+              and _ch_fin.get("isFinalize") is True, str(_ch_fin)[:300])
+        check("收尾也带 accessToken 头（同一条身份），guid 非空",
+              bool(_ch_streamurl)
+              and _ch_streamurl[0][2].get("x-acs-dingtalk-access-token") == "TOKEN-1"
+              and bool(_ch_fin.get("guid")),
+              str(_ch_streamurl[0][2] if _ch_streamurl else {})[:200])
+
+        _ch_calls.clear()
+        try:
+            _cdt.post_json_status = _ch_fake_post
+            _cdt.put_json_status = _ch_fake_post
+            _ch_cardch.send_text(_ch_cmsg, "卡片正文")
+        finally:
+            _cdt.post_json_status = _ch_real_post
+            _cdt.put_json_status = _ch_real_put
+        _ch_g2 = [c[1].get("guid") for c in _ch_calls
+                  if c[0] == _cdt.CARD_STREAM_API]
+        check("guid 每次新起一份（复用会让钉钉把两段当成同一次流式）",
+              bool(_ch_g2) and _ch_g2[0] != _ch_fin.get("guid"),
+              f"{_ch_fin.get('guid')} / {_ch_g2}")
+
         _ch_notpl = _cdt.DingTalk("dingtalk", {"client_id": "cid",
                                                "client_secret": "sec",
                                                "card_mode": True})
         _ch_calls.clear()
         try:
             _cdt.post_json_status = _ch_fake_post
+            _cdt.put_json_status = _ch_fake_post
             _ch_nok, _ch_ninfo = _ch_notpl.send_card(_ch_cmsg, "正文")
         finally:
             _cdt.post_json_status = _ch_real_post
+            _cdt.put_json_status = _ch_real_put
         check("card 模式没有模版 ID → 明确拒绝，且一个请求都不发（不猜）",
               _ch_nok is False and "模版" in str(_ch_ninfo.get("error") or "")
               and not _ch_calls, f"{_ch_ninfo} / {len(_ch_calls)} 次请求")
@@ -1467,9 +1529,11 @@ def _run() -> int:
 
         try:
             _cdt.post_json_status = _ch_fail_post
+            _cdt.put_json_status = _ch_fail_post
             _ch_fok, _ch_finfo = _ch_cardch.send_text(_ch_cmsg, "卡片正文")
         finally:
             _cdt.post_json_status = _ch_real_post
+            _cdt.put_json_status = _ch_real_put
         _ch_hooks = [c for c in _ch_calls if c[0] != _cdt.CARD_API]
         _ch_ftext = (((_ch_hooks[0][1] or {}).get("text") or {}).get("content")
                      if _ch_hooks else "")
@@ -1480,6 +1544,82 @@ def _run() -> int:
         check("退回文字时正文类型仍然是 msgtype: text（不是把卡片塞进 webhook）",
               bool(_ch_hooks) and (_ch_hooks[0][1] or {}).get("msgtype") == "text",
               str((_ch_hooks[0][1] if _ch_hooks else {}))[:160])
+
+        # 收尾失败 = 这条卡片路没走通：卡还在转圈，人看不见正文。
+        def _ch_fin_fail(url, payload=None, **kw):
+            # 只让**收尾**那条失败：投放与 sessionWebhook 都成功，才看得出回退的是
+            # 哪一步（把整条都弄成 500，回退文字那条判据会因为 webhook 也失败而假红）。
+            _ch_calls.append((url, payload, kw.get("headers") or {}))
+            if url == _cdt.CARD_STREAM_API:
+                return 500, '{"success":false}'
+            return 200, "{}"
+
+        _ch_calls.clear()
+        try:
+            _cdt.post_json_status = _ch_fin_fail
+            _cdt.put_json_status = _ch_fin_fail
+            _ch_dok, _ch_dinfo = _ch_cardch.send_card(_ch_cmsg, "卡片正文")
+        finally:
+            _cdt.post_json_status = _ch_real_post
+            _cdt.put_json_status = _ch_real_put
+        check("收尾失败 → send_card 说「没送到」，且 sent 停在 0（那一块不算看见）",
+              _ch_dok is False and "收尾" in str(_ch_dinfo.get("error") or "")
+              and int(_ch_dinfo.get("sent") or 0) == 0, str(_ch_dinfo)[:240])
+
+        _ch_calls.clear()
+        try:
+            _cdt.post_json_status = _ch_fin_fail
+            _cdt.put_json_status = _ch_fin_fail
+            _ch_ffok, _ch_ffinfo = _ch_cardch.send_text(_ch_cmsg, "卡片正文")
+        finally:
+            _cdt.post_json_status = _ch_real_post
+            _cdt.put_json_status = _ch_real_put
+        _ch_ffhooks = [c for c in _ch_calls
+                       if c[0] not in (_cdt.CARD_API, _cdt.CARD_STREAM_API)]
+        _ch_fftext = (((_ch_ffhooks[0][1] or {}).get("text") or {}).get("content")
+                      if _ch_ffhooks else "")
+        check("收尾失败 → 同样退回文字（不然人只看见一张转圈的卡）",
+              _ch_ffok is True and bool(_ch_ffhooks) and "收尾" in _ch_fftext
+              and _ch_fftext.rstrip().endswith("卡片正文"),
+              f"{_ch_ffok} {_ch_fftext[:120]!r}")
+
+        def _ch_refused_post(url, payload=None, **kw):
+            _ch_calls.append((url, payload, kw.get("headers") or {}))
+            if url == _cdt.CARD_API:
+                return 200, '{"success":false,"result":{}}'
+            return 200, "{}"
+
+        _ch_calls.clear()
+        try:
+            _cdt.post_json_status = _ch_refused_post
+            _cdt.put_json_status = _ch_refused_post
+            _ch_rok, _ch_rinfo = _ch_cardch.send_card(_ch_cmsg, "正文")
+        finally:
+            _cdt.post_json_status = _ch_real_post
+            _cdt.put_json_status = _ch_real_put
+        check("投放回了 success:false → 当场判失败，也不再发那第二个请求",
+              _ch_rok is False and "投放失败" in str(_ch_rinfo.get("error") or "")
+              and not [c for c in _ch_calls if c[0] == _cdt.CARD_STREAM_API],
+              str(_ch_rinfo)[:240])
+
+        _ch_nofin = _cdt.DingTalk("dingtalk",
+                                  {"client_id": "cid", "client_secret": "sec",
+                                   "card_mode": True, "card_template_id": "tpl9",
+                                   "card_finalize": False})
+        _ch_nofin.access_token = lambda: "TOKEN-1"
+        _ch_calls.clear()
+        try:
+            _cdt.post_json_status = _ch_fake_post
+            _cdt.put_json_status = _ch_fake_post
+            _ch_qok, _ch_qinfo = _ch_nofin.send_card(_ch_cmsg, "卡片正文")
+        finally:
+            _cdt.post_json_status = _ch_real_post
+            _cdt.put_json_status = _ch_real_put
+        check("收尾可以关（普通卡片模版用不上流式）→ 只投放、不发那第二个请求",
+              _ch_qok is True
+              and bool([c for c in _ch_calls if c[0] == _cdt.CARD_API])
+              and not [c for c in _ch_calls if c[0] == _cdt.CARD_STREAM_API],
+              str([c[0].rsplit("/", 1)[-1] for c in _ch_calls]))
 
         # ---- 4) 微信：iLink 的几处硬形状
         _ch_w1 = _cwc.parse_inbound({"message_type": 1, "from_user_id": "u1",
