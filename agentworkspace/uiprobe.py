@@ -346,6 +346,9 @@ def workspace() -> Path:
         "aaas": {"url": START_URL, "token": None},
         "agent": {"revision": "probe-v1"},
         "server": {"port": 8777},
+        # A2A 默认就是**开**的（用户拍板：启动即注册）。写出来是因为这一页的
+        # 一条断言要读它的**真**监听地址 —— 不写会碰巧也对，但那是碰巧。
+        "channels": {"a2a": {"enabled": True}},
     }, ensure_ascii=False, indent=2), encoding="utf-8")
     return ws
 
@@ -526,6 +529,28 @@ def _probe(port: int) -> dict:
             # 没有码时该是 404 + 一句人话，**不是 500**。
             # **同步** XHR：`evaluate_js` 不会等 Promise（异步 fetch 拿回来的是
             # 一个 Promise 对象，json 解不出东西 —— 这条门第一版就这么假绿过）。
+            # ---- 第三个频道（A2A）：**别人连进来**那条路 ------------------
+            # 它与 IM 那两条的差别全在「人该填什么」上，所以三条断言都盯着差别：
+            # 四个字段、没有「@ 才回」那一格、「验一下」验的是注册。
+            # ``#chinfo`` 是**服务端说的实况**：真页面里它必须带着真端口
+            # （写死一句「已注册」在这里是不许的 —— 那条断言就是防这个）。
+            win.evaluate_js(
+                "document.querySelectorAll('#chanlist button[data-open]')[2].click()")
+            box["chA2aFields"] = win.evaluate_js(
+                "document.querySelectorAll('#chfields input[data-k]').length")
+            box["chA2aInfo"] = win.evaluate_js(
+                "(document.querySelector('#chinfo')||{}).textContent||''")
+            box["chA2aInfoShown"] = win.evaluate_js(
+                "(function(){var e=document.querySelector('#chinfo');"
+                "return !!(e && !e.hidden && e.offsetParent!==null);})()")
+            box["chA2aAtHidden"] = win.evaluate_js(
+                "(function(){var w=document.querySelector('#chatonlywrap');"
+                "return !!(w && w.hidden);})()")
+            box["chA2aTestLabel"] = win.evaluate_js(
+                "(document.querySelector('#chtest')||{}).textContent||''")
+            box["chA2aTitle"] = win.evaluate_js(
+                "(document.querySelector('#chtitle')||{}).textContent||''")
+            win.evaluate_js("document.querySelector('#chcancel').click()")
             box["qrRoute"] = win.evaluate_js(
                 "(function(){ var x = new XMLHttpRequest();"
                 " x.open('GET', '/api/channels/qr?name=wechat', false);"
@@ -717,8 +742,10 @@ def _judge(r: dict, box: dict, disk: dict, api: dict) -> list[dict]:
          "detail": f"unknown={r.get('verUnknown')!r} restored={r.get('verRestored')!r}"},
 
         # -- 频道（设置里那一节，第68轮）------------------------------------
-        {"name": "设置页里有「频道」两行（钉钉 / 微信）",
-         "ok": box.get("chanRows") == 2, "detail": str(box.get("chanRows"))},
+        # 第82轮起是**三**行：A2A 也是这个设置页里的一条频道（别人连进来那条路）。
+        # 这条门盯的是「每一行都真画得出来」，所以数字跟着频道表走才对。
+        {"name": "设置页里有「频道」三行（钉钉 / 微信 / A2A）",
+         "ok": box.get("chanRows") == 3, "detail": str(box.get("chanRows"))},
         {"name": "状态字说得出「未配置」（不空白，也不假装已连接）",
          "ok": "未配置" in str(box.get("chanState")),
          "detail": str(box.get("chanState"))},
@@ -774,6 +801,21 @@ def _judge(r: dict, box: dict, disk: dict, api: dict) -> list[dict]:
         {"name": "微信那页的说明字真写进去了（扫码提示，不是空行）",
          "ok": "再点一次" in str(box.get("chWxNote")),
          "detail": str(box.get("chWxNote"))[:80]},
+        {"name": "A2A 那页四个字段（registry / 卡片名 / 对外地址 / 固定端口）",
+         "ok": box.get("chA2aFields") == 4, "detail": str(box.get("chA2aFields"))},
+        {"name": "A2A 的状态行是服务端说的实况：真页面里带着 9100–10000 的端口",
+         "ok": (box.get("chA2aInfoShown") is True
+                and "监听" in str(box.get("chA2aInfo"))
+                and any(f":{p}/" in str(box.get("chA2aInfo"))
+                        for p in range(9100, 10001))),
+         "detail": str(box.get("chA2aInfo"))[:160]},
+        {"name": "A2A 那页没有「群里 @ 才回」（它没有群可 @）",
+         "ok": box.get("chA2aAtHidden") is True, "detail": str(box.get("chA2aAtHidden"))},
+        {"name": "A2A 那一页点得开，且标题写着 A2A（不是把上一页的抽屉照抄过来）",
+         "ok": "A2A" in str(box.get("chA2aTitle")), "detail": str(box.get("chA2aTitle"))},
+        {"name": "「验一下」在 A2A 上说清了它验的是注册（不是「测一下凭据」）",
+         "ok": "注册" in str(box.get("chA2aTestLabel")),
+         "detail": str(box.get("chA2aTestLabel"))},
         {"name": "整轮点下来没有一次回调抛异常（有 = 人看到的就是「点了没反应」）",
          "ok": jserrs == [], "detail": str(box.get("jsErrors"))[:300]},
         {"name": "取消能关掉抽屉，设置面板还在（回到上一层，不是整页塌掉）",

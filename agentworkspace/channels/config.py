@@ -36,6 +36,11 @@ from .. import settings
 #
 # `login=True`：这个频道靠**扫码**建立信任，没有可填的凭据；它的「配齐」由
 # token 文件决定（见 ``channels/__init__.py`` 的 ``ready_for``）。
+#: ADP registry 的默认地址。写 ``127.0.0.1`` 而不是 ``localhost``：
+#: localhost 可能先解析到 ``::1``，而 OACP 实测在 ``127.0.0.1:8000`` 应答 ——
+#: 那么填表时省下的四个字符，会变成一次「连不上」。
+DEFAULT_REGISTRY = "http://127.0.0.1:8000"
+
 CHANNELS: dict[str, dict] = {
     "dingtalk": {
         "label": "钉钉",
@@ -64,6 +69,30 @@ CHANNELS: dict[str, dict] = {
         "login": True,
         "room_note": "微信这边平台不给我们「谁 @ 了机器人」这个字段，"
                      "所以群里的消息收到就回；不想它插话就把它移出那个群。",
+    },
+    # A2A：**不是「连出去」的频道，而是「别人连进来」的频道** —— 启动时在
+    # 9100–10000 里挑一个端口对外供卡，再把自己注册到 ADP registry。
+    # 所以它要的四项与 IM 那两条完全不一样：地址、卡片名、对外地址、固定端口。
+    "a2a": {
+        "label": "A2A（把工作区的小助理暴露出去）",
+        "doc": "https://github.com/a2aproject/A2A",
+        "fields": {
+            "registry": {"label": "Registry 地址（ADP，本机 OACP 默认 8000）",
+                         "secret": False},
+            "card_name": {"label": "卡片名（registry 列表里显示的名字）",
+                          "secret": False},
+            "advertise": {"label": "对外地址（留空 = 本机回环，跨机 / 反代才填）",
+                          "secret": False},
+            "port": {"label": "固定端口（留空 = 9100–10000 自动挑）", "secret": False},
+        },
+        "required": (),
+        # 用户拍板「启动时自动、默认开」：默认值写在字段表里，而不是靠人先点一次保存。
+        "defaults": {"enabled": True, "registry": DEFAULT_REGISTRY},
+        "switches": ("enabled",),
+        "supports_card": False,
+        "login": False,
+        "rooms": False,                  # 没有群聊：@ 才回那一格对它没有意义
+        "test_label": "验一次注册",
     },
 }
 
@@ -109,6 +138,14 @@ def normalize(name: str, raw) -> dict:
             continue                       # 空着 = 不改（这一条与 `merge` 同义）
         if len(text) > 512:
             raise BadChannel(f"{field['label']}太长了（{len(text)} 字符）")
+        if key == "port":
+            # 端口要的是一个**数**，不是一段文字。校验放在这里，是因为它到
+            # ``socket.bind`` 之前都不该变形（``"91OO"`` 那种到绑的时候才发现就太晚了）。
+            if not text.isdigit() or not 1024 <= int(text) <= 65535:
+                raise BadChannel(
+                    f"{field['label']}要填 1024–65535 之间的端口号（现在是「{text}」）")
+            out[key] = str(int(text))
+            continue
         out[key] = text
     for key in spec.get("switches", ("enabled", "at_only")):
         if key in raw:
@@ -150,15 +187,21 @@ def load(root: Path) -> dict:
     cfg = settings.load(Path(root))
     raw = cfg.get("channels")
     out: dict = {}
-    if not isinstance(raw, dict):
-        return out
+    # **没有 channels 这一段也要走到下面**（第82轮的一条门抓到的真问题）：
+    # 一个刚装好的工作区根本没有 ``config.json``，那时提前 ``return {}`` 会让
+    # 「A2A 默认开」永远不生效 —— 而 A2A 是唯一一个「不用填、启动就该跑」的频道。
     for name in NAMES:
-        one = raw.get(name)
-        out[name] = dict(one) if isinstance(one, dict) else {}
+        one = raw.get(name) if isinstance(raw, dict) else None
+        row = dict(one) if isinstance(one, dict) else {}
         # 退役开关在这一层就剥掉：运行时读到的配置里**根本没有这两个键** ——
         # 旧 config.json 里还写着 ``card_finalize: false`` 也不可能再改变行为。
         for key in RETIRED:
-            out[name].pop(key, None)
+            row.pop(key, None)
+        # 默认值：**没有这个键时才补**。写成「每次覆盖」的话，一个「人关掉了」
+        # 的频道读回来还是开着的 —— 那正是「我明明关了它还在跑」这类投诉的形状。
+        for key, value in (CHANNELS[name].get("defaults") or {}).items():
+            row.setdefault(key, value)
+        out[name] = row
     return out
 
 
@@ -184,9 +227,15 @@ def save(root: Path, name: str, raw) -> dict:
         # 扫码类频道第一次保存（其实只是点了一下「启用」）时默认启用：
         # 人能点进来就已经表达了「我要用它」。
         merged.setdefault("enabled", True)
+    defaults = spec.get("defaults") or {}
     if "enabled" not in merged:
-        merged["enabled"] = False
-    merged.setdefault("at_only", DEFAULT_AT_ONLY)
+        merged["enabled"] = bool(defaults.get("enabled", False))
+    for key, value in defaults.items():
+        merged.setdefault(key, value)
+    # ``at_only`` 只属于有群聊的频道：给它写进一个没有群聊的频道，会让下一个人
+    # 以为那一格对它有用（没人读的键不等于无害）。
+    if "at_only" in spec.get("switches", ()):
+        merged.setdefault("at_only", DEFAULT_AT_ONLY)
     # 其余开关（card_mode 之类）默认**关** —— 新能力不改变老用户看到的东西。
     for key in spec.get("switches", ()):
         if key not in ("enabled", "at_only"):
@@ -274,6 +323,10 @@ def public_one(name: str, one: dict) -> dict:
         "at_only": bool(one.get("at_only", DEFAULT_AT_ONLY)),
         "supports_card": bool(spec.get("supports_card")),
         "card_mode": bool(one.get("card_mode")) if spec.get("supports_card") else False,
+        # 「有没有群聊」与「验一下」那一格的措辞：两条都是**频道之间的差别**，
+        # 所以由字段表说了算，页面不写 if (name === ...)。
+        "rooms": bool(spec.get("rooms", True)),
+        "test_label": str(spec.get("test_label") or "测一下凭据"),
         # 「投放后收尾」「先投一张处理中」**不在这里**：它们不是配置（第80轮）。
         "pid": str(one.get("pid") or DEFAULT_PID),
         "configured": configured(name, one),

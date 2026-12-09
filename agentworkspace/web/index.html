@@ -558,9 +558,12 @@
   <form class="dlg" id="chform">
     <div class="dhd"><h3 id="chtitle">频道</h3><span class="ver" id="chstate"></span></div>
     <div class="hint" id="chwhy"></div>
+    <!-- 只读的**运行时事实**（A2A：监听在哪 · 注册上没）。它不是输入框：
+         它由服务端说，人改不了；没有话要说的频道整行藏起来。 -->
+    <div class="hint" id="chinfo" hidden></div>
     <div id="chfields"></div>
     <label class="chk" for="chen"><input type="checkbox" id="chen"> 启用（保存后生效）</label>
-    <label class="chk" for="chatonly"><input type="checkbox" id="chatonly">
+    <label class="chk" id="chatonlywrap" for="chatonly"><input type="checkbox" id="chatonly">
       群里 @ 才回（不 @ 就不说话）</label>
     <label class="chk" id="chcardwrap" for="chcard" hidden><input type="checkbox" id="chcard">
       用卡片回话（card 模式：钉钉里排版更好看，要多填一个「卡片模版 ID」）</label>
@@ -2259,6 +2262,21 @@ function openChannel(name) {
     : `还差：${(st.missing || []).join('、') || '（未配置）'}`;
   $('#chen').checked = !!st.enabled;
   $('#chatonly').checked = st.at_only !== false;
+  /* 「@ 才回」只属于**有群聊**的频道。A2A 是别人连进来，没有群可 @ ——
+     留着那一格等于让人去勾一件不存在的事（与 card 模式那格同一条判据：
+     藏整个 label，不是藏 input —— 藏 input 会在抽屉里留一行空白）。 */
+  const atWrap = $('#chatonlywrap');
+  if (atWrap) atWrap.hidden = (f.rooms === false);
+  /* 服务端说的实况。空着就藏起来（钉钉 / 微信没有这种话要说）。 */
+  const infoRow = $('#chinfo');
+  if (infoRow) {
+    infoRow.textContent = st.info || '';
+    infoRow.hidden = !st.info;
+  }
+  /* 「验一下」那一格的措辞是**频道之间的差别**：A2A 验的是注册，不是凭据。
+     交给字段表说（`test_label`），页面不写 if (name === 'a2a')。 */
+  const testBtn = $('#chtest');
+  if (testBtn) testBtn.textContent = f.test_label || '测一下凭据';
   /* card 模式**只对支持的频道出现**（个人微信没有卡片这条路）。藏的是整个
      label 而不是 input：藏 input 会在抽屉里留下一行空白，人以为界面写坏了。 */
   const cardWrap = $('#chcardwrap');

@@ -41,6 +41,7 @@ from . import base as basemod
 from . import bus as busmod
 from . import commands as commandsmod
 from . import config, outbox as outboxmod, router as routermod, state as statemod
+from .a2a import A2A
 from .dingtalk import DingTalk
 from .wechat import WeChat
 
@@ -68,7 +69,7 @@ def wechat_token_on_disk(state_dir: Path, name: str) -> bool:
 
 def channel_class(name: str):
     """频道名 → 实现类。**唯一的这张表**（多一处就有一处会漂）。"""
-    return {"dingtalk": DingTalk, "wechat": WeChat}.get(name)
+    return {"dingtalk": DingTalk, "wechat": WeChat, "a2a": A2A}.get(name)
 
 
 class Manager:
@@ -178,6 +179,7 @@ class Manager:
             return
         opts = dict(one)
         opts["_state_dir"] = str(self._state_dir())
+        opts["_data_dir"] = str(self.root)      # A2A 的卡片/状态文件要用工作区根
         ch = cls(name, opts,
                  on_message=lambda msg, n=name: self._on_message(n, msg),
                  on_state=lambda kind, error="", detail=None, n=name:
@@ -272,6 +274,10 @@ class Manager:
                 "bound": bool(getattr(ch, "ready", False)) if ch is not None
                 else not self._needs_login(name),
                 "running": self._alive(name),
+                # 一句话的**运行时事实**（A2A 是「监听在哪 + 注册上没」）。
+                # 只有真的有话要说的频道才给，其余是空串 —— 界面据此藏那一行。
+                "info": (ch.describe() if hasattr(ch, "describe") else "")
+                if ch is not None else "",
                 "qr": bool(getattr(ch, "qr_png", lambda: b"")()) if ch is not None else False,
             })
             out[name] = d
@@ -707,6 +713,10 @@ class Manager:
         except Exception as exc:               # noqa: BLE001
             out = {"ok": False, "message": f"平台拒绝了：{exc}",
                    "detail": {"error": f"{type(exc).__name__}: {exc}"}}
+        if name == "a2a":
+            # 注册状态由注册器说话：一次「验一下」不该把一个正在退避重试的频道
+            # 推成 green，也不该把「registry 临时连不上」记成频道挂了。
+            return out
         st = self.states[name]
         if out.get("ok"):
             st.ok()

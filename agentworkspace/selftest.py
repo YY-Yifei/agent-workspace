@@ -166,6 +166,32 @@ def _relax_stdout() -> None:
             pass
 
 
+def _quiet_a2a(ws: Path) -> None:
+    """把夹具工作台里的 A2A 显式关掉（``[14g]`` 自己用开启的那一份去验）。
+
+    A2A 的默认是**开**（用户拍板：启动即注册）。但「跑一遍 selftest」不该变成
+    「在你这台机器上开一个监听端口、还去连 127.0.0.1:8000」—— 测试的最小副作用
+    就是没有副作用。所以夹具里把它写死成关，判据本身在 [14g] 里单独验。
+    """
+    import json as _json
+
+    path = Path(ws) / "config.json"
+    try:
+        cfg = _json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        cfg = {}
+    if not isinstance(cfg, dict):
+        cfg = {}
+    channels = cfg.get("channels")
+    channels = dict(channels) if isinstance(channels, dict) else {}
+    one = channels.get("a2a")
+    one = dict(one) if isinstance(one, dict) else {}
+    one["enabled"] = False
+    channels["a2a"] = one
+    cfg["channels"] = channels
+    path.write_text(_json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
 def main(argv: list[str] | None = None) -> int:
     """自检入口：**默认在临时工作台里跑**，``--here`` 才动真工作台。
 
@@ -197,6 +223,7 @@ def main(argv: list[str] | None = None) -> int:
     else:
         tmp = Path(tempfile.mkdtemp(prefix="aw-selftest-"))
         WS = fixtures.build(tmp)
+        _quiet_a2a(WS)
         print(f"[临时工作台] {WS}", flush=True)
         print("        （workspace/ 的只读副本 + pomodoro/memo；--here 改测真工作台）",
               flush=True)
@@ -494,6 +521,10 @@ def _run() -> int:
         # 那时会认它、hasUi=true），穿越要指向工作台根的 config.json。目标不存在
         # 的话，旧代码也会「碰巧」是对的 —— 那就测不出任何东西。
         _mk("config.json", '{"hub":"ws://127.0.0.1:1/"}')
+        # 这一份 config.json 里没有 channels → A2A 走**默认开**，于是 serve() 会在
+        # 跑门的这台机器上真开一个监听端口，还每隔几秒去连 127.0.0.1:8000。
+        # 门的最小副作用就是没有副作用：显式关掉它（判据本身在 [14g] 里单独验）。
+        _quiet_a2a(tmp_ws)
         _mk("plugins/config.json", '{"hub":"ws://127.0.0.1:1/"}')
 
         rt2 = kernel.Runtime(tmp_ws)
@@ -2898,6 +2929,326 @@ def _run() -> int:
         _m_mgr.stop()
     finally:
         _ch_rmtree(_m_root, ignore_errors=True)
+
+    print("[14g] A2A：启动即注册、端口 9100–10000 自探、把小助理暴露出去")
+    # 这一段分四层，理由与 [14d] 同型（门要自己准备它要判的东西）：
+    #   1) 卡片 —— 用**注册中心那一份**校验器验（不是我们自己说合规）；
+    #   2) 端口 —— 真占一个端口，看它跳不跳；显式端口被占，看它报不报错；
+    #   3) 注册 —— 一个假 registry 收 POST，验「交的是卡片地址」与失败原话；
+    #   4) 端到端 —— 真起端点、真发一条 message/send，看 task 从 working 到 completed。
+    from http.server import BaseHTTPRequestHandler as _A2ABase
+    from http.server import ThreadingHTTPServer as _A2AServer
+    from urllib.request import Request as _A2AReq
+    from urllib.request import urlopen as _A2AOpen
+
+    from .channels import a2a as _a2a
+
+    _a2a_dir = Path(tempfile.mkdtemp(prefix="aw-a2a-"))
+    _a2a_base = "http://127.0.0.1:9101"
+    _a2a_card = _a2a.card(_a2a_dir, name="", base=_a2a_base)
+    check("卡片里的地址只有一处算：base + /a2a",
+          _a2a_card["supportedInterfaces"][0]["url"] == _a2a_base + "/a2a",
+          str(_a2a_card["supportedInterfaces"]))
+    check("卡片名留空 = 「<工作区名> · 小助理」（不是空字符串，registry 会拒）",
+          _a2a_card["name"].startswith(_a2a_dir.name) and "小助理" in _a2a_card["name"],
+          _a2a_card["name"])
+    check("卡片说 streaming=false（这一版没有 message/stream，就别在卡上说有）",
+          _a2a_card["capabilities"]["streaming"] is False)
+    try:                                   # 对照注册中心那一份校验器（手边有才比）
+        _a2a_sys = __import__("sys")
+        _a2a_sys.path.insert(0, str(Path(r"D:\projects\claw").glob("A2A Auto Discover") and
+                                    Path(r"D:\projects\claw\A2A Auto Discover") / "registry"))
+        from adp_registry.card import validate_card as _A2AValidate
+        _a2a_problems = _A2AValidate(_a2a_card)
+        check("我们的卡片过 registry 的 §6.3 必填校验（不是自说自话）",
+              _a2a_problems == [], str(_a2a_problems))
+    except Exception as _a2a_exc:
+        skip("registry 的校验器不在手边，跳过交叉校验", f"{type(_a2a_exc).__name__}: {_a2a_exc}")
+
+    # ---- 2) 端口：只有「被占用」才跳；显式端口被占要说人话
+    check("端口区间是 9100–10000（用户拍板：避开内核那套 9000–9999）",
+          (_a2a.MIN_PORT, _a2a.MAX_PORT) == (9100, 10000),
+          f"{_a2a.MIN_PORT}–{_a2a.MAX_PORT}")
+    import socket as _a2a_socket
+    # **不赌 9100 一定是空的**（同一轮里别的门段、甚至这台机器上真跑着的产品都可能
+    # 占着它 —— 上一版就这样整轮崩在 bind 上）。从区间里找一个**真能绑上**的端口，
+    # 再把它占住，看它跳不跳。判据是「跳过了它」，不是「跳到了 9101」。
+    _a2a_hold = None
+    _a2a_held = 0
+    for _a2a_p in range(_a2a.MIN_PORT, _a2a.MIN_PORT + 64):
+        _a2a_probe = _a2a_socket.socket()
+        try:
+            _a2a_probe.bind(("127.0.0.1", _a2a_p))
+        except OSError:
+            _a2a_probe.close()
+            continue
+        _a2a_probe.listen(1)
+        _a2a_hold, _a2a_held = _a2a_probe, _a2a_p
+        break
+    check("区间里找得到一个能占住的端口（改这段时先看这句：找不到说明真全占了）",
+          _a2a_hold is not None, f"从 {_a2a.MIN_PORT} 起试了 64 个")
+    if _a2a_hold is not None:
+        try:
+            _a2a_sock, _a2a_port, _a2a_skipped = _a2a.pick_socket("127.0.0.1")
+            _a2a_sock.close()
+            check("被占的那个端口会被跳过，并如实写进 skipped",
+                  _a2a_port != _a2a_held and _a2a_held in _a2a_skipped,
+                  f"占住 {_a2a_held} → 拿到 {_a2a_port} / 跳过 {_a2a_skipped}")
+            try:
+                _a2a.pick_socket("127.0.0.1", want=_a2a_held)
+                _a2a_busy = ""
+            except _a2a.PortBusy as _a2a_exc:
+                _a2a_busy = str(_a2a_exc)
+            check("显式填了端口就不许偷偷换一个"
+                  "（换了 = registry 里多一条地址未知的旧记录）",
+                  str(_a2a_held) in _a2a_busy and "固定端口" in _a2a_busy, _a2a_busy)
+        finally:
+            _a2a_hold.close()
+
+    # ---- 3) 配置：默认开（用户拍板），关掉之后读回来还是关的
+    check("A2A 的默认是**开**：一份从没保存过 a2a 的 config.json，读出来 enabled=True",
+          _ccfg.load(_a2a_dir).get("a2a", {}).get("enabled") is True,
+          str(_ccfg.load(_a2a_dir).get("a2a")))
+    check("A2A 的 registry 默认是 127.0.0.1:8000（不写 localhost：可能解析到 ::1）",
+          _ccfg.load(_a2a_dir).get("a2a", {}).get("registry") == "http://127.0.0.1:8000")
+    _a2a_pub = _ccfg.public_one("a2a", {})
+    check("A2A 没有「群里 @ 才回」这一格（没有群可 @），也没有卡片模式",
+          _a2a_pub["rooms"] is False and _a2a_pub["supports_card"] is False)
+    try:
+        _ccfg.normalize("a2a", {"port": "91OO"})
+        _a2a_bad_port = ""
+    except _ccfg.BadChannel as _a2a_exc:
+        _a2a_bad_port = str(_a2a_exc)
+    check("端口填了非数字：当场说清楚（不是等到 bind 才炸）",
+          "1024–65535" in _a2a_bad_port, _a2a_bad_port)
+    _ccfg.save(_a2a_dir, "a2a", {"enabled": False})
+    check("人关掉之后，读回来还是关的（默认值只补「没有这个键」的时候）",
+          _ccfg.load(_a2a_dir).get("a2a", {}).get("enabled") is False,
+          str(_ccfg.load(_a2a_dir).get("a2a")))
+
+    # ---- 4) 注册：一个假 registry，收 POST、回 id、能演 422 / 400
+    _a2a_reg = {"seen": [], "mode": "ok"}
+
+    class _A2ARegH(_A2ABase):
+        def log_message(self, *args):
+            pass
+
+        def _out(self, code, obj):
+            data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_GET(self):                              # noqa: N802
+            if self.path.startswith("/.well-known/a2a-registry.json"):
+                return self._out(200, {"name": "假 registry", "apiBase": "/v1",
+                                       "probeIntervalSeconds": 300})
+            if self.path.startswith("/v1/agents/"):
+                return self._out(200, {"id": self.path.rsplit("/", 1)[-1],
+                                       "status": "ok",
+                                       "lastOkAt": "2026-12-09T00:00:00Z"})
+            return self._out(404, {"code": "NOT_FOUND", "message": "没有"})
+
+        def do_POST(self):                             # noqa: N802
+            raw = self.rfile.read(int(self.headers.get("content-length") or 0))
+            try:
+                body = json.loads(raw or b"{}")
+            except ValueError:
+                body = {}
+            _a2a_reg["seen"].append(body)
+            if _a2a_reg["mode"] == "unreachable":
+                return self._out(422, {"code": "CARD_UNREACHABLE",
+                                       "message": "抓不到这张卡"})
+            if _a2a_reg["mode"] == "badurl":
+                return self._out(400, {"code": "BAD_URL", "message": "只收 https"})
+            return self._out(201, {"id": "a_0123456789abcdef",
+                                   "manageToken": "tok-1", "url": body.get("url")})
+
+        def do_DELETE(self):                           # noqa: N802
+            _a2a_reg["seen"].append({"delete": self.path,
+                                     "token": self.headers.get("X-ADP-Token")})
+            self.send_response(204)
+            self.send_header("content-length", "0")
+            self.end_headers()
+
+    _a2a_regsrv = _A2AServer(("127.0.0.1", 0), _A2ARegH)
+    _a2a_regsrv.daemon_threads = True
+    threading.Thread(target=_a2a_regsrv.serve_forever, daemon=True).start()
+    _a2a_regbase = f"http://127.0.0.1:{_a2a_regsrv.server_address[1]}"
+
+    _a2a_reg["mode"] = "unreachable"
+    try:
+        _a2a.register(_a2a_regbase, "http://127.0.0.1:9103/.well-known/agent-card.json")
+        _a2a_reg_err = ""
+    except _a2a.RegError as _a2a_exc:
+        _a2a_reg_err = str(_a2a_exc)
+    check("422 会说成「registry 拒了 + 它给的原话」，不当成功",
+          "CARD_UNREACHABLE" in _a2a_reg_err and "抓不到这张卡" in _a2a_reg_err,
+          _a2a_reg_err)
+    _a2a_reg["mode"] = "badurl"
+    try:
+        _a2a.register(_a2a_regbase, "http://127.0.0.1:9103/.well-known/agent-card.json")
+        _a2a_bad_url = ""
+    except _a2a.RegError as _a2a_exc:
+        _a2a_bad_url = str(_a2a_exc)
+    check("BAD_URL + http 地址：说清「这个 registry 只收 https」（spec §7.1/§7.2）",
+          "只收 https" in _a2a_bad_url, _a2a_bad_url)
+    _a2a_reg["mode"] = "ok"
+
+    # ---- 5) 端到端：真起端点，真发一条 message/send
+    _a2a_seen_msgs = []
+
+    def _a2a_on_message(msg):
+        _a2a_seen_msgs.append(msg)
+
+        def _later():
+            time.sleep(0.2)
+            _a2a_chan.send_text(msg, f"收到：{msg['text']}")
+
+        threading.Thread(target=_later, daemon=True).start()
+
+    _a2a_chan = _a2a.A2A("a2a", {"_data_dir": str(_a2a_dir),
+                                "_state_dir": str(_a2a_dir / "channels"),
+                                "registry": _a2a_regbase, "enabled": True},
+                         on_message=_a2a_on_message)
+    _a2a_chan._check_every = 0.3
+    _a2a_thread = threading.Thread(target=_a2a_chan.run, daemon=True)
+    _a2a_thread.start()
+    _a2a_deadline = time.time() + 15
+    while not _a2a_chan._port and time.time() < _a2a_deadline:
+        time.sleep(0.02)
+    check("端点真的起来了（自己挑了 9100–10000 里的一个）",
+          9100 <= _a2a_chan._port <= 10000, str(_a2a_chan._port))
+    _a2a_served = {}
+    try:
+        _a2a_served = json.loads(_A2AOpen(_a2a_chan._card_endpoint(), timeout=8).read())
+    except Exception as _a2a_exc:                    # noqa: BLE001
+        _a2a_served = {"error": f"{type(_a2a_exc).__name__}: {_a2a_exc}"}
+    check("HTTP 上真能取到那张卡（注册前必须先能供卡，否则稳定拿 422）",
+          _a2a_served.get("name") and _a2a_served.get("supportedInterfaces"),
+          str(_a2a_served)[:200])
+    _a2a_deadline = time.time() + 10
+    while not _a2a_reg["seen"] and time.time() < _a2a_deadline:
+        time.sleep(0.05)
+    # **只认我们自己那张卡的地址**：``seen`` 里还有前面 422 / BAD_URL 两次实验留下的
+    # POST，它们同样带着卡片地址 —— 上一版读 ``seen[0]``，于是「注册改成交 /a2a」
+    # 这条改动被前面那两条记录盖过去了（咬人测试当场抓到的假绿）。
+    _a2a_mine = [one for one in _a2a_reg["seen"]
+                 if isinstance(one, dict)
+                 and str(one.get("url") or "").startswith(_a2a_chan._base)]
+    check("启动之后**自己**发了注册（没人叫它，是 run() 里那一步）",
+          bool(_a2a_mine), str(_a2a_reg["seen"])[:200])
+    check("交上去的就是**我们自己那张卡的地址**（不是 /a2a，spec §5.2 自己去抓卡）",
+          bool(_a2a_mine)
+          and str(_a2a_mine[-1].get("url")) == _a2a_chan._card_endpoint()
+          and str(_a2a_mine[-1].get("url")).endswith("/.well-known/agent-card.json"),
+          str(_a2a_mine[-1:])[:200])
+    check("注册成功之后面板那一行说得出来（id + registry），不是一句「连接中」",
+          "已注册" in _a2a_chan.describe() and "a_0123456789abcdef" in _a2a_chan.describe(),
+          _a2a_chan.describe())
+    _a2a_state = {}
+    try:
+        _a2a_state = json.loads((_a2a_dir / "channels" / "a2a.json").read_text(
+            encoding="utf-8"))
+    except (OSError, ValueError):
+        _a2a_state = {}
+    check("注册结果落盘（重启能复用，不必再抓一次）",
+          _a2a_state.get("id") == "a_0123456789abcdef"
+          and _a2a_state.get("card_endpoint", "").endswith("/agent-card.json"),
+          str(_a2a_state)[:200])
+
+    _a2a_body = {"jsonrpc": "2.0", "id": 1, "method": "message/send",
+                 "params": {"message": {"kind": "message", "role": "user",
+                                        "messageId": "gate-1", "contextId": "",
+                                        "parts": [{"kind": "text", "text": "做个番茄钟"}]}}}
+    _a2a_ans = {}
+    try:
+        _a2a_ans = json.loads(_A2AOpen(
+            _A2AReq(_a2a_chan._base + "/a2a", data=json.dumps(_a2a_body).encode(),
+                    headers={"content-type": "application/json"}), timeout=30).read())
+    except Exception as _a2a_exc:                    # noqa: BLE001
+        _a2a_ans = {"error": f"{type(_a2a_exc).__name__}: {_a2a_exc}"}
+    _a2a_task = (_a2a_ans.get("result") or {}) if isinstance(_a2a_ans, dict) else {}
+    check("message/send 走完一条：task 到 completed，artifact 里就是小助理说的话",
+          _a2a_task.get("status", {}).get("state") == "completed"
+          and (_a2a_task.get("artifacts") or [{}])[0].get("parts", [{}])[0].get(
+              "text") == "收到：做个番茄钟",
+          json.dumps(_a2a_ans, ensure_ascii=False)[:300])
+    check("进来的那句话走的是**同一条投递链**（peer_id 就是这个对话的 contextId）",
+          bool(_a2a_seen_msgs) and _a2a_seen_msgs[0]["text"] == "做个番茄钟"
+          and _a2a_seen_msgs[0]["kind"] == "user"
+          and _a2a_seen_msgs[0]["peer_id"].startswith("a2a-"),
+          str(_a2a_seen_msgs[:1])[:200])
+    _a2a_get = {}
+    try:
+        _a2a_get = json.loads(_A2AOpen(_A2AReq(
+            _a2a_chan._base + "/a2a",
+            data=json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tasks/get",
+                             "params": {"id": _a2a_task.get("id")}}).encode(),
+            headers={"content-type": "application/json"}), timeout=10).read())
+    except Exception as _a2a_exc:                    # noqa: BLE001
+        _a2a_get = {"error": f"{type(_a2a_exc).__name__}: {_a2a_exc}"}
+    check("tasks/get 能查回刚才那条（等不到同步答复的客户端靠它）",
+          (_a2a_get.get("result") or {}).get("status", {}).get("state") == "completed",
+          json.dumps(_a2a_get, ensure_ascii=False)[:200])
+    _a2a_stream = {}
+    try:
+        _a2a_stream = json.loads(_A2AOpen(_A2AReq(
+            _a2a_chan._base + "/a2a",
+            data=json.dumps({"jsonrpc": "2.0", "id": 3, "method": "message/stream",
+                             "params": {}}).encode(),
+            headers={"content-type": "application/json"}), timeout=10).read())
+    except Exception as _a2a_exc:                    # noqa: BLE001
+        _a2a_stream = {"error": f"{type(_a2a_exc).__name__}: {_a2a_exc}"}
+    check("卡片说 streaming=false，就**真**不认 message/stream（-32601，不是假装推流）",
+          (_a2a_stream.get("error") or {}).get("code") == -32601,
+          json.dumps(_a2a_stream, ensure_ascii=False)[:200])
+    _a2a_chan.stop()
+    _a2a_thread.join(8)
+    check("停得下来（不留一个占着端口的线程）", not _a2a_thread.is_alive())
+
+    # ---- 6) 总管：默认开的那一份配置，apply() 就该把它起来
+    class _A2ARt:
+        def subscribe(self):
+            return queue.Queue()
+
+        def unsubscribe(self, q):
+            pass
+
+        def publish(self, *args, **kwargs):
+            pass
+
+    class _A2AHub:
+        def __init__(self, root):
+            self.root = Path(root)
+
+    _a2a_mgr_dir = Path(tempfile.mkdtemp(prefix="aw-a2a-mgr-"))
+    try:
+        _ccfg.save(_a2a_mgr_dir, "a2a", {"enabled": True, "registry": _a2a_regbase})
+        _a2a_mgr = _ChManager(_A2ARt(), _A2AHub(_a2a_mgr_dir), _a2a_mgr_dir)
+        _a2a_mgr.apply()
+        _a2a_deadline = time.time() + 15
+        _a2a_row = {}
+        while time.time() < _a2a_deadline:
+            _a2a_row = _a2a_mgr.status().get("a2a") or {}
+            if "监听" in str(_a2a_row.get("info")):
+                break
+            time.sleep(0.05)
+        check("总管按配置把它摆正了（running 为真）", _a2a_row.get("running") is True,
+              str(_a2a_row)[:200])
+        check("面板拿到的那一行是**真**地址（不是写死的字符串）",
+              "监听" in str(_a2a_row.get("info"))
+              and any(f":{p}/" in str(_a2a_row.get("info"))
+                      for p in range(9100, 10001)),
+              str(_a2a_row.get("info"))[:200])
+        _a2a_mgr.stop()
+    finally:
+        shutil.rmtree(_a2a_mgr_dir, ignore_errors=True)
+    _a2a_regsrv.shutdown()
+    _a2a_regsrv.server_close()
+    shutil.rmtree(_a2a_dir, ignore_errors=True)
 
     print("[14c] 模型层错误**原样透传** —— 不挑字段、不拼接、不改写")
     # 判据：错误从产生它的那一层到屏幕，只允许一件事 —— 序列化成文本。
