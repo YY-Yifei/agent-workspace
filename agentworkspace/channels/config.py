@@ -88,6 +88,11 @@ CHANNELS: dict[str, dict] = {
             "advertise": {"label": "对外地址（留空 = 本机回环，跨机 / 反代才填）",
                           "secret": False},
             "port": {"label": "固定端口（留空 = 9100–10000 自动挑）", "secret": False},
+            # 第84轮：这一格决定「对面发一句、多久没答复就先回 working」。
+            # 它是**客户端耐心**，不是模型能力 —— 必须小于对面客户端的 HTTP 超时，
+            # 否则答案会写进一条对面早就断了的连接（openthree 的 block_wait 同一个理由）。
+            "block_wait": {"label": "同步等多久（秒；留空 = 45，0 = 立刻返回 working）",
+                           "secret": False},
         },
         "required": (),
         # 用户拍板「启动时自动、默认开」：默认值写在字段表里，而不是靠人先点一次保存。
@@ -161,6 +166,19 @@ def normalize(name: str, raw) -> dict:
             continue                       # 空着 = 不改（这一条与 `merge` 同义）
         if len(text) > 512:
             raise BadChannel(f"{field['label']}太长了（{len(text)} 字符）")
+        if key == "block_wait":
+            # 等多久是一个**秒数**，不是一段文字：`"45s"` / `"一半"` 到 `Event.wait`
+            # 才炸就太晚了，而且那时它已经写进 config.json、看起来像「填对了」。
+            try:
+                seconds = float(text)
+            except ValueError:
+                raise BadChannel(
+                    f"{field['label']}要填秒数（现在是「{text}」）") from None
+            if seconds < 0 or seconds > 600:
+                raise BadChannel(
+                    f"{field['label']}要填 0–600 之间的秒数（现在是「{text}」）")
+            out[key] = f"{seconds:g}"
+            continue
         if key == "port":
             # 端口要的是一个**数**，不是一段文字。校验放在这里，是因为它到
             # ``socket.bind`` 之前都不该变形（``"91OO"`` 那种到绑的时候才发现就太晚了）。

@@ -44,6 +44,27 @@
    ``send_media`` 写进 artifact 的 file part。**只认内联 base64**：``http(s)``
    的 URI 一律不取 —— 一个无鉴权端点 + 服务端主动取任意 URL，等于把内网暴露给
    任何能发消息的人（openthree 的同一条判据）。
+3. **图与文件**：进来的图交给视觉模型（``msg["images"]``，与 IM 那两条同一条路），
+   进来的文件落 ``assets/`` 并把路径写进正文（它要用就去读），出去的文件由
+   ``send_media`` 写进 artifact 的 file part。**只认内联 base64**：``http(s)``
+   的 URI 一律不取 —— 一个无鉴权端点 + 服务端主动取任意 URL，等于把内网暴露给
+   任何能发消息的人（openthree 的同一条判据）。
+
+**第84轮补的一件事**（用户问：「为什么和 workspace 小助理说话像是卡住，直到给我
+回复才恢复」）：
+
+之前每个 ``message/send`` 都**无条件**等满 45 秒 —— 答复在 45 秒内到，就干等答复；
+不到，就干等超时。中间没有第三条路，而三条能给出中间态的路当时全堵着（没流式、
+没回调、也不读对面的 ``blocking``）。照 openthree 的做法补上判据：
+
+    ``configuration.blocking``  显式给了就照办（true 等 / false 立刻回 working）
+    登记了回调地址              **缺省不等**：结论一会儿 POST 过去，等它只是白占连接
+    两样都没有                  等，但**有界**（``block_wait``，面板可配；0 = 从不等）
+
+外加 ``tasks/pushNotificationConfig/{set,get,delete}``（0.3 斜杠写法与 1.x 驼峰写法
+都收），终态时把整个 Task 单线程 FIFO 投递过去（有界重试 / 不跟随重定向 / 不读响应
+正文）。仍然**没有流式**：``message/stream`` 照旧 -32601 —— 那是卡片上
+``streaming:false`` 的诚实，不是这一轮漏掉的东西。
 """
 
 from __future__ import annotations
@@ -52,10 +73,13 @@ import base64
 import errno
 import json
 import os
+import queue
 import socket
 import tempfile
 import threading
 import time
+import urllib.error
+import urllib.request
 import uuid
 from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -83,9 +107,41 @@ FILE_MODE = "application/octet-stream"
 #: 判不出 Magic Bytes 的类型，收下也进不了模型，声明它只会让人白试一次。
 IMAGE_MODES = tuple(mediamod.EXT)
 
-#: 一次同步答复最多等多久。等不到就回 ``working`` —— 客户端可以 ``tasks/get`` 接着问。
-#: 45 秒是**客户端耐心**，不是模型能力：小助理一轮可能跑几分钟，卡在这里不礼貌。
-SYNC_WAIT = 45.0
+#: 缺省等多久（秒）—— ``block_wait`` 这一格的默认值，面板可改。
+#: 45 是**客户端耐心**，不是模型能力：小助理一轮可能跑几分钟，卡在这里不礼貌。
+#: 它还必须**小于对面客户端的 HTTP 超时**（openthree 的面板默认 60 秒，同一个理由）：
+#: 等得比对面久，那条连接在对面眼里早就断了，我们的答案写进一个没人读的 socket。
+DEFAULT_BLOCK_WAIT = 45.0
+
+# --- 回调（push notifications）的参数 --------------------------------------
+# 单次 POST 的超时得罩得住一份大 Task：千兆 0.3 秒、百兆 2.3 秒、公网 20 Mbps
+# 上行约 11 秒。5 秒会让公网回调**必然**超时，然后被重试 —— 投递线程被占半分钟
+# 以上，还是一条都送不到（openthree 踩过的那条）。
+PUSH_TIMEOUT = 60.0
+# 但「每次 60 秒 × 4 次」= 4 分钟，而投递是**单线程 FIFO**：一个收下连接就说话的
+# 对面能把后面所有回调堵四分钟。所以再加一道总预算：用完就放弃，结论仍在 tasks/get 里。
+PUSH_TOTAL_BUDGET = 150.0
+PUSH_TRIES = 4                  # 最多试几次（首次 + 3 次重试）
+PUSH_BACKOFF = (0.5, 1.0, 2.0)  # 两次之间的等待
+PUSH_STOP_GRACE = 5.0           # stop() 等投递线程排空的上限（秒）
+
+# JSON-RPC 方法名：0.3 的斜杠写法与 1.x 的驼峰写法都收 —— 十行的事，换来「对面想用
+# 哪套方言都通」。``message/stream`` **故意不在**任何表里：它落到「未知方法 -32601」，
+# 而那正是客户端换方言重试的信号（卡片的 streaming 也写着 false）。
+SEND_METHODS = ("message/send", "SendMessage")
+GET_METHODS = ("tasks/get", "GetTask")
+CANCEL_METHODS = ("tasks/cancel", "CancelTask")
+PUSH_SET_METHODS = ("tasks/pushNotificationConfig/set", "CreateTaskPushNotificationConfig",
+                    "SetTaskPushNotificationConfig")
+PUSH_GET_METHODS = ("tasks/pushNotificationConfig/get", "GetTaskPushNotificationConfig")
+PUSH_DELETE_METHODS = ("tasks/pushNotificationConfig/delete",
+                       "DeleteTaskPushNotificationConfig")
+#: 流式那几条：拒的理由是「卡片说了 false」，不是「没实现」。
+STREAM_METHODS = ("message/stream", "SendStreamingMessage",
+                  "tasks/resubscribe", "ResubscribeTask")
+#: 「列回调地址」不收：我们的一个 task 只有一个回调地址（登记即替换），列出来永远
+#: 是那一条。拒它是**准确**的答复，不是实现缺口。
+UNSUPPORTED_METHODS = ("tasks/pushNotificationConfig/list", "ListTaskPushNotificationConfig")
 #: 注册失败的退避（秒）。最后一档 300 秒：不刷屏，但也不会永远不再试。
 BACKOFF = (2.0, 5.0, 15.0, 60.0, 300.0)
 #: 注册成功之后，隔多久回头确认「条目还在」（registry 重启会丢库）。
@@ -146,6 +202,10 @@ def card(root: Path, *, name: str = "", base: str = "", version: str = "") -> di
     写 true 就得真能推 —— 卡片上第一个不许撒谎的字段就是这个。过程照样看得见，
     只是走 ``status.message`` + ``metadata``（``tasks/get`` 一次的答复里就有）。
 
+    ``capabilities.pushNotifications`` 说 **true**（第84轮起）：置 true 的客户端才会
+    把 ``{url, token}`` 递过来（内联或 ``tasks/pushNotificationConfig/set``），
+    我们也才会在终态时真的 POST 过去。说了就得做 —— 这个字段与 streaming 同理。
+
     输入输出的那两组是**真能力**：图交给视觉模型、文件落 ``assets/``、答复里的
     附件写进 artifact 的 file part。
     """
@@ -166,7 +226,7 @@ def card(root: Path, *, name: str = "", base: str = "", version: str = "") -> di
             {"url": where, "protocolBinding": "JSONRPC",
              "protocolVersion": PROTOCOL_VERSION},
         ],
-        "capabilities": {"streaming": False, "pushNotifications": False,
+        "capabilities": {"streaming": False, "pushNotifications": True,
                          "stateTransitionHistory": False},
         # **声明的就是真能收的**：图片那几种来自 ``media.sniff`` 的那张表
         # （判得出什么就收什么），文件走 ``assets/``；出去的是文字 + 文件 part。
@@ -266,6 +326,169 @@ def _span(seconds: float) -> str:
     return f"{left // 3600}h{(left % 3600) // 60:02d}m"
 
 
+def _num(raw: Any, default: float) -> float:
+    """读一个数字选项；空 / 读不懂 → 默认值。
+
+    **不抛**：这是一个「人可能在设置里填错一个字」的输入，而它决定的是「等多久」，
+    不是「能不能服务」。填错了就按缺省等 —— 错的另一边是频道起不来，代价不成比例。
+    """
+    if raw is None:
+        return default
+    text = str(raw).strip()
+    if not text:
+        return default
+    try:
+        return float(text)
+    except (TypeError, ValueError):
+        return default
+
+
+def _redact(url: str) -> str:
+    """日志里给人看的地址：只留 ``scheme://host/…``。
+
+    回调地址的 path 常常就是一次性 token（``/a2a/push/<token>``）。把它原样写进
+    日志，等于把一个凭据复制进一个谁都能读的文件里。
+    """
+    parts = urlsplit(str(url or ""))
+    if not parts.scheme or not parts.netloc:
+        return "<地址看不出来>"
+    return f"{parts.scheme}://{parts.netloc}/…"
+
+
+def _client_waits(config: Dict[str, Any], *, push: bool = False) -> bool:
+    """这次 ``message/send`` 该等到答案再回吗？—— 缺省 ``not push``。
+
+    规范的缺省是 ``blocking=false``（立刻回 ack，调用方自己轮询）。这里**不照那个
+    缺省来**，但两种情况分开答，判据是同一条：**对方拿得到答案吗？**
+
+    * **登记了回调地址（``push=True``）** —— 按规范缺省，立刻回 ``working``。答案
+      一会儿由我们 POST 到那个地址，对方不需要在响应里等，也不需要在别处轮询。
+      挂住 45 秒等一个马上要单独送出去的结果，只会让长任务撞上对方的 HTTP 超时。
+    * **没登记（``push=False``）** —— 按「等」处理。这是实测出来的（openthree 与
+      这一版都验过）：有的客户端收到 ``working`` 之后**再也不问** —— 既不发
+      ``message/stream``，也不轮询 ``tasks/get``；对这类调用方，答案**只有**放进
+      这个响应里才看得见。回得太早等于把结论丢进一个没人读的地方。
+
+    等的代价有界：最多 ``block_wait`` 秒（缺省 45），到点照旧回 ``working``，任务
+    继续跑，之后一次 ``tasks/get`` 仍能拿到结论。
+
+    显式给了 ``blocking`` 的调用方知道自己要什么，一律照办 —— 包括「登记了回调但
+    仍然要等」（``blocking: true``）。值读不懂（``"true"``、``""``、``1``…）时按
+    ``not push`` 处理：错的另一边是对方永远看不到结果，而这一边只是慢一点。
+    """
+    raw = config.get("blocking")
+    if isinstance(raw, str):
+        return raw.strip().lower() not in {"false", "0", "no", "off"}
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, (int, float)):
+        return raw != 0
+    return not push
+
+
+def _push_config(raw: Any) -> Optional[Dict[str, Any]]:
+    """把一处回调配置收敛成 ``{url, token?, authorization?}``；没给 → ``None``。
+
+    地址非法**当场拒**（``-32602``）：静默接受一个 ``ftp://`` / 相对路径 / 缺 host
+    的地址，等于承诺「结果会送到」却永远不会有人收到 —— 对方只会看到任务一直
+    ``working``，而那正是「回调」要消灭的那种症状。宁可让它在登记这一刻就失败。
+
+    只收 ``http`` / ``https``：这两个是我们唯一会真的去 POST 的协议。``token`` 原样
+    保留（它要走 ``X-A2A-Notification-Token`` 头），``authentication.credentials``
+    按规范当作**完整的 Authorization 头值**使用 —— 它只进不出（见 ``_push_public``）。
+    """
+    if not isinstance(raw, dict) or not raw:
+        return None
+    url = str(raw.get("url") or "").strip()
+    if not url:
+        raise _Rpc(-32602, "pushNotificationConfig.url 不能为空")
+    parts = urlsplit(url)
+    if parts.scheme not in ("http", "https") or not parts.netloc:
+        raise _Rpc(-32602, f"回调地址必须是 http(s) 绝对地址，收到 {url!r}")
+    config: Dict[str, Any] = {"url": url}
+    token = str(raw.get("token") or "").strip()
+    if token:
+        config["token"] = token
+    auth = raw.get("authentication")
+    credentials = ""
+    if isinstance(auth, dict):
+        credentials = str(auth.get("credentials") or "").strip()
+    if credentials:
+        config["authorization"] = credentials
+    return config
+
+
+def _push_from_configuration(configuration: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """``message/send`` 里内联带过来的回调配置（0.3 与 1.x 两个位置都认）。
+
+    内联是唯一**不会赛跑**的位置：任务在同一个请求里就被登记了回调地址，所以它刚
+    跑完那一下（可能比我们回包还早）也知道该往哪儿送。
+    """
+    for key in ("pushNotificationConfig", "taskPushNotificationConfig"):
+        if key in configuration:
+            return _push_config(configuration.get(key))
+    return None
+
+
+def _push_from_params(params: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """``tasks/pushNotificationConfig/set`` 的参数（三套方言的参数名）。"""
+    for key in ("pushNotificationConfig", "taskPushNotificationConfig", "config"):
+        if params.get(key) is not None:
+            return _push_config(params.get(key))
+    return None
+
+
+def _push_public(config: Dict[str, Any]) -> Dict[str, Any]:
+    """回给调用方的配置视图：``url`` + ``token``（credentials **只进不出**）。"""
+    doc = {"url": config.get("url")}
+    if config.get("token"):
+        doc["token"] = config["token"]
+    return doc
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """不跟随重定向：3xx 原样当状态码交回来。
+
+    跟随重定向等于把「POST 到 A」变成「POST 到 A 指定的任何地方」：地址本来就是
+    调用方给的，再让它链式改一次，我们就成了替它打内网的跳板。3xx 在这里算一次
+    投递失败（记日志），不是一次跳转。
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: D102
+        return None
+
+
+class _Down(RuntimeError):
+    """回调投递时的连接层失败（连不上 / 超时 / 读到一半断连）。"""
+
+
+def _post_push(url: str, payload: dict, headers: Dict[str, str], timeout: float) -> int:
+    """POST 一份 JSON，**只返回状态码**（响应正文一行都不读）。
+
+    不读正文有两个理由：投递只关心「收下了没有」；而一份几十 MB 的响应会把投递
+    线程按在别人的网络上 —— 那正是这条队列最不该发生的事。opener 每次现建：
+    一次投递最多四次，而共享一个 opener 意味着这条线程与别的线程共用连接池状态，
+    为一个每几秒才用一次的对象付这个风险不值得。
+    """
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    hdrs = {"Content-Type": "application/json", "Accept": "application/json"}
+    hdrs.update(headers or {})
+    req = urllib.request.Request(url, data=data, headers=hdrs, method="POST")
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+    try:
+        with opener.open(req, timeout=max(0.5, float(timeout))) as resp:
+            return int(getattr(resp, "status", 200) or 200)
+    except urllib.error.HTTPError as exc:
+        code = int(getattr(exc, "code", 0) or 0)
+        try:
+            exc.close()
+        except Exception:                   # noqa: BLE001
+            pass
+        return code
+    except Exception as exc:                # noqa: BLE001 - 网络层的错都归成一句人话
+        raise _Down(f"{type(exc).__name__}: {exc}") from exc
+
+
 def _agent_message(text: str, context: str = "") -> dict:
     """小助理说的一句话（A2A 的 ``Message`` 形状）。"""
     return {
@@ -311,7 +534,7 @@ class Task:
 
     __slots__ = ("id", "context", "state", "text", "error", "opened", "closed",
                  "files", "event", "canceled", "lock",
-                 "activity", "activity_at", "steps", "file_bytes")
+                 "activity", "activity_at", "steps", "file_bytes", "push")
 
     def __init__(self, task_id: str, context: str) -> None:
         self.id = task_id
@@ -334,6 +557,10 @@ class Task:
         self.steps = 0
         # 附件字节数（预算用；条数走 len(self.files)）。
         self.file_bytes = 0
+        #: 这个任务的回调地址（``{url, token?, authorization?}``）；没登记就是 None。
+        #: **跟着 task 走，不跟着某一次请求走**：追加消息常常不带 configuration，
+        #: 而它的新结论一样要送出去（openthree 的同一条判据）。
+        self.push: Optional[Dict[str, Any]] = None
 
     # -- 迁移 ---------------------------------------------------------
     def working(self) -> None:
@@ -563,6 +790,12 @@ class A2A(Channel):
         self._lock = threading.Lock()
         self._reg_thread: Optional[threading.Thread] = None
         self._check_every = CHECK_EVERY
+        # 回调投递：一个队列 + **一条**线程。一条线程而不是「每次回调一个线程」：
+        # 多线程会让追加消息的新结论越过上一轮的旧结论，对面看到的就是「先答 B 再答 A」。
+        self._push_q: "queue.Queue[Any]" = queue.Queue()
+        self._push_lock = threading.Lock()
+        self._push_thread: Optional[threading.Thread] = None
+        self._push_stopped = False
         #: 注册这件事的现状（面板那一行只读状态就读它）。
         self.info: Dict[str, Any] = {"id": "", "error": "", "registry": "",
                                      "card_endpoint": "", "at": 0.0}
@@ -597,6 +830,9 @@ class A2A(Channel):
 
     def stop(self) -> None:
         super().stop()
+        # 先让投递线程把排着的送完（有上限），再拆服务端：反过来的话，那些回调
+        # 会在「频道已经没了」之后才醒过来，而它们的结论其实早就该走了。
+        self._push_stop()
         if self._serving.is_set() and self._srv is not None:
             try:
                 self._srv.shutdown()        # 等 serve_forever 收尾（它在另一条线程上）
@@ -607,6 +843,17 @@ class A2A(Channel):
                 self._srv.server_close()
             except Exception:               # noqa: BLE001
                 pass
+
+    @property
+    def block_wait(self) -> float:
+        """同步答复最多等几秒（``block_wait``，缺省 45；0 = 只回 working 不等）。
+
+        **每次现读**：面板改完下一步就生效，不用重启（与其它几个旋钮同一条规矩）。
+        负数按 0 处理：它的意思是「从不等」，而不是「等一个负数秒」（那在
+        ``Event.wait`` 里是「立刻返回」，行为一样但看不出人想干什么）。
+        """
+        wait = _num(self.option("block_wait"), DEFAULT_BLOCK_WAIT)
+        return 0.0 if wait < 0 else wait
 
     def _advertise(self, host: str, port: int) -> str:
         """别人眼里的我。填了「对外地址」就用它（跨机 / 反代场景）。"""
@@ -695,6 +942,8 @@ class A2A(Channel):
         if task is None:
             return False, {"skipped": "这条消息不是 A2A 进来的"}
         ok = task.settle(text)
+        if ok:
+            self._settled(task)
         return ok, {"task": task.id, "state": task.state}
 
     def send_status(self, msg: dict, *, error: bool = True) -> tuple[bool, Dict[str, Any]]:
@@ -703,6 +952,8 @@ class A2A(Channel):
         if task is None:
             return False, {"skipped": "这条消息不是 A2A 进来的"}
         ok = task.fail("这一句没有回来（小助理那一轮超时了）")
+        if ok:
+            self._settled(task)
         return ok, {"task": task.id, "state": task.state}
 
     def send_media(self, msg: dict, item: dict) -> tuple[bool, Dict[str, Any]]:
@@ -958,14 +1209,25 @@ class A2A(Channel):
         method = str(body.get("method") or "")
         params = body.get("params") if isinstance(body.get("params"), dict) else {}
         try:
-            if method == "message/send":
+            if method in SEND_METHODS:
                 out = self._message_send(params)
-            elif method == "tasks/get":
+            elif method in GET_METHODS:
                 out = self._tasks_get(params)
-            elif method == "tasks/cancel":
+            elif method in CANCEL_METHODS:
                 out = self._tasks_cancel(params)
-            elif method in ("message/stream", "tasks/resubscribe"):
-                raise _Rpc(-32601, f"这个方法没开（卡片的 capabilities.streaming 是 false）：{method}")
+            elif method in PUSH_SET_METHODS:
+                out = self._rpc_push_set(params)
+            elif method in PUSH_GET_METHODS:
+                out = self._rpc_push_get(params)
+            elif method in PUSH_DELETE_METHODS:
+                out = self._rpc_push_delete(params)
+            elif method in STREAM_METHODS:
+                raise _Rpc(-32601,
+                           f"这个方法没开（卡片的 capabilities.streaming 是 false）：{method}")
+            elif method in UNSUPPORTED_METHODS:
+                raise _Rpc(-32601,
+                           f"这个方法没开：{method}（一个任务只有一个回调地址，登记即替换，"
+                           f"没有「列出来」这回事）")
             else:
                 raise _Rpc(-32601, f"没有这个方法：{method}")
         except _Rpc as exc:
@@ -980,6 +1242,16 @@ class A2A(Channel):
     def _message_send(self, params: dict) -> dict:
         msg = params.get("message") if isinstance(params.get("message"), dict) else {}
         text, files, notes = parts_of(msg)
+        # 这次请求的两样「怎么回」：``configuration.blocking`` 与内联的回调地址。
+        # blocking 两个位置都认：规范把它放在 ``configuration`` 里，而现实中有的
+        # 客户端直接放在 params 顶上（顶层那个**不覆盖** configuration 里显式写的）。
+        config = params.get("configuration")
+        config = dict(config) if isinstance(config, dict) else {}
+        if "blocking" not in config and "blocking" in params:
+            config["blocking"] = params.get("blocking")
+        # 内联回调地址在这里就校验（非法地址当场 -32602）：**与任务一起登记**，
+        # 是这个功能唯一不赛跑的位置 —— 任务跑完可能比回包还早。
+        push = _push_from_configuration(config)
         # 图与文件走两条不同的路（与钉钉 / 微信同一条判据）：图给视觉模型看，
         # 文件只留一条路径 —— 让模型「读一个 PDF」比「把 PDF 当图塞进去」可靠得多。
         images, _saved, more = self._intake(files)
@@ -1000,9 +1272,14 @@ class A2A(Channel):
         with self._lock:
             seen = self._by_msg.get(mid)
         if seen is not None and not seen.closed:
+            # 重投同一条：还它原来那张 task，而不是再问小助理一遍。带了回调配置就
+            # 更新它 —— 「登记」不该因为消息重复而被悄悄记住成「没登记」。
+            if push is not None:
+                with seen.lock:
+                    seen.push = push
             return seen.as_dict()
         context = str(msg.get("contextId") or "").strip() or f"a2a-{mid[:12]}"
-        task = self._new_task(mid, context)
+        task = self._new_task(mid, context, push)
         inner = {
             "text": text,
             "kind": "user",
@@ -1017,10 +1294,19 @@ class A2A(Channel):
             "raw": msg,
             "_a2a_task": task,
         }
+        # 判据见 `_client_waits`：显式 blocking 照办；登记了回调就缺省不等；否则等。
+        blocking = _client_waits(config, push=push is not None)
         task.working()
+        if not blocking:
+            # 立刻要回 working 的那一方，第一帧不该是一个没有任何细节的状态 ——
+            # 有状态位的频道就让状态位说话（与钉钉 AI 卡片的「处理中」同一个判据）。
+            task.note("已收到，开始处理")
         self.emit(inner)
-        # 等回答；等不到就回 working（客户端可以 tasks/get 接着问）。
-        task.event.wait(SYNC_WAIT)
+        # 等不等不是「我们耐不耐烦」，是「对方拿得到答案吗」。等也有界：``block_wait``
+        # 到点照旧回 working，任务继续跑，之后一次 ``tasks/get`` 仍能拿到结论。
+        wait = self.block_wait
+        if blocking and wait > 0:
+            task.event.wait(wait)
         return task.as_dict()
 
     def _tasks_get(self, params: dict) -> dict:
@@ -1035,11 +1321,181 @@ class A2A(Channel):
             raise _Rpc(-32001, f"没有这个任务：{params.get('id')}")
         if not task.cancel():
             raise _Rpc(-32002, "这个任务已经结束了，取消不了")
+        # 取消也是终态：登记了回调的那一方同样该拿到这条结论（否则它只能自己轮询）。
+        self._settled(task)
         return task.as_dict()
 
+    # ------------------------------------------------------------ 回调登记
+    def _push_task(self, params: dict) -> "tuple[str, Task]":
+        """取 ``taskId`` 指向的任务；没有就 ``-32001``。
+
+        ``id`` 与 ``taskId`` 都认：0.3 的 send/get 用 ``id``，回调这几个方法用
+        ``taskId``，而 1.x 的写法两边混着来。认两个键是十行的事，换来方言不再重要。
+        """
+        task_id = str(params.get("taskId") or params.get("id") or "").strip()
+        if not task_id:
+            raise _Rpc(-32602, "缺少 taskId")
+        task = self._find(task_id)
+        if task is None:
+            raise _Rpc(-32001, f"没有这个任务：{task_id}（进程重启后任务表会清空）")
+        return task_id, task
+
+    def _rpc_push_set(self, params: dict) -> dict:
+        """登记 / 替换这个任务的回调地址。
+
+        替换而不是追加：一个 task 只有一个结论要送，留着一堆地址只会让同一条结论
+        被送好几遍。登记**不等到终态**才生效 —— 任务此刻还在跑，正好赶上。
+        """
+        task_id, task = self._push_task(params)
+        config = _push_from_params(params)
+        if config is None:
+            raise _Rpc(-32602, "缺少 pushNotificationConfig")
+        with task.lock:
+            task.push = config
+        return {"taskId": task_id, "pushNotificationConfig": _push_public(config)}
+
+    def _rpc_push_get(self, params: dict) -> dict:
+        task_id, task = self._push_task(params)
+        with task.lock:
+            config = task.push
+        if not isinstance(config, dict):
+            # 说清「是**配置**没有，不是任务没有」：-32001 在别处等于任务不存在，
+            # 只给码不给话会让对面以为自己的 id 写错了。
+            raise _Rpc(-32001, f"任务 {task_id} 没有登记回调地址")
+        return {"taskId": task_id, "pushNotificationConfig": _push_public(config)}
+
+    def _rpc_push_delete(self, params: dict) -> dict:
+        """撤掉回调地址。本来就没了也算成功 —— DELETE 是幂等的。"""
+        task_id, task = self._push_task(params)
+        with task.lock:
+            task.push = None
+        return {"taskId": task_id}
+
+    # ------------------------------------------------------------ 回调投递
+    def _settled(self, task: Task) -> None:
+        """一个 task 走到终态之后的**唯一收尾**：把结论排进回调队列。
+
+        三个终态出口（settle / fail / cancel）都走这里。让 Task 自己通知就需要它
+        认识频道，而 Task 只是一张数据；放在调用方就只有**三处**要记得改 ——
+        漏一处就是「客户端等不到回调，而 tasks/get 里明明有结论」。
+        """
+        self._enqueue_push(task)
+
+    def _enqueue_push(self, task: Task) -> None:
+        """把**终态**快照入队；不做任何 IO。
+
+        只在终态发，是规范允许的一次收窄（规范说「状态或产物变化时」）：我们能观察
+        到的迁移只有 ``submitted → working → 终态``，而 ``working`` 那一刻调用方手上
+        已经有了 —— 它就写在 ``message/send`` 的响应里，再推一条只是多一次往返。
+
+        配置在这里**快照**：这一条代表「那个终态已经发生了」。之后 ``delete`` 只拦住
+        后续事件，收不回已经在路上的结论。
+        """
+        with task.lock:                     # RLock：``as_dict()`` 里还会再加一次
+            config = task.push
+            if not isinstance(config, dict) or not str(config.get("url") or ""):
+                return
+            payload = task.as_dict()        # 与 ``tasks/get`` 完全同一个视图
+            task_id = task.id
+        self._ensure_push_worker()
+        self._push_q.put((task_id, payload, dict(config)))
+
+    def _ensure_push_worker(self) -> None:
+        """按需起投递线程（第一次有回调要发时）。``stop()`` 之后不再起。"""
+        with self._push_lock:
+            if self._push_stopped:
+                return
+            if self._push_thread is not None and self._push_thread.is_alive():
+                return
+            self._push_thread = threading.Thread(
+                target=self._push_loop, name=f"aw-ch-{self.name}-push", daemon=True)
+            self._push_thread.start()
+
+    def _push_loop(self) -> None:
+        """单线程 FIFO：同一个 task 的先后两条结论**按顺序**送达。"""
+        while True:
+            item = self._push_q.get()
+            try:
+                if item is None:
+                    return
+                task_id, payload, config = item
+                try:
+                    self._deliver(task_id, payload, config)
+                except Exception:           # noqa: BLE001 - 一条回调炸了不该让线程退出
+                    self.log.exception("A2A 回调 %s 投递时出错", task_id)
+            finally:
+                self._push_q.task_done()
+
+    def _deliver(self, task_id: str, payload: dict, config: dict) -> bool:
+        """POST 整个 Task；失败按有界退避重试。返回是否送达。
+
+        重试判据：连不上 / 超时 / 5xx / 429 值得再试；其余 4xx 是**对方明确拒收**
+        （token 不认识、路径不对），重试只会把同一个拒绝重放几遍。
+        """
+        url = str(config.get("url") or "")
+        headers: Dict[str, str] = {}
+        token = str(config.get("token") or "")
+        if token:
+            headers["X-A2A-Notification-Token"] = token
+        authorization = str(config.get("authorization") or "")
+        if authorization:
+            headers["Authorization"] = authorization
+        where = _redact(url)                # 日志里不出现 path：token 通常就在里面
+        last = ""
+        deadline = time.monotonic() + PUSH_TOTAL_BUDGET
+        for attempt in range(1, PUSH_TRIES + 1):
+            try:
+                # 单次超时仍要罩得住一份大 Task，但**不能超过总预算**：否则一个收下
+                # 连接就不说话的对面，会让这一次投递独吞整条 FIFO。
+                budget = min(PUSH_TIMEOUT, max(1.0, deadline - time.monotonic()))
+                status = _post_push(url, payload, headers, budget)
+            except _Down as exc:
+                last = str(exc)
+            else:
+                if 200 <= status < 300:
+                    self.log.info("A2A 回调 %s → %s 已送达（HTTP %d，第 %d 次）",
+                                  task_id, where, status, attempt)
+                    return True
+                last = f"HTTP {status}"
+                if status < 500 and status != 429:
+                    self.log.warning("A2A 回调 %s 拒收任务 %s 的结论（%s）——"
+                                     "结论仍在 tasks/get 里", where, task_id, last)
+                    return False
+            if attempt < PUSH_TRIES:
+                if time.monotonic() >= deadline:
+                    self.log.warning("A2A 回调 %s 的总预算（%.0f 秒）用完，任务 %s 剩下的"
+                                     "投递放弃 —— 结论仍在 tasks/get 里",
+                                     where, PUSH_TOTAL_BUDGET, task_id)
+                    return False
+                time.sleep(PUSH_BACKOFF[min(attempt - 1, len(PUSH_BACKOFF) - 1)])
+        self.log.warning("A2A 回调 %s 连不上，任务 %s 的结论没送出去（%s）——"
+                         "结论仍在 tasks/get 里", where, task_id, last)
+        return False
+
+    def _push_stop(self) -> None:
+        """叫停投递线程：先让它把队列里排着的送完（有上限），再退出。"""
+        with self._push_lock:
+            worker, self._push_thread = self._push_thread, None
+            self._push_stopped = True
+            if worker is not None:
+                self._push_q.put(None)
+        if worker is not None:
+            worker.join(timeout=PUSH_STOP_GRACE)
+            if worker.is_alive():
+                self.log.warning("A2A 回调线程没在 %.0f 秒内排空，剩下的不再重试",
+                                 PUSH_STOP_GRACE)
+
     # ------------------------------------------------------------ task 表
-    def _new_task(self, msg_id: str, context: str) -> Task:
+    def _new_task(self, msg_id: str, context: str,
+                  push: Optional[Dict[str, Any]] = None) -> Task:
+        """建一条 task 并挂上回调地址 —— **两件事在同一把锁里**。
+
+        ``push`` 在这里赋值，不是在建完之后补一行：中间那段缝里若来了一个
+        ``tasks/pushNotificationConfig/set``，它写进去的地址会被补的那一行盖掉，
+        而症状是「回调没发出去」，不是「慢了一点」。
+        """
         task = Task(uuid.uuid4().hex, context)
+        task.push = push
         with self._lock:
             self._tasks[task.id] = task
             self._by_msg[msg_id] = task
