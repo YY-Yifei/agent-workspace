@@ -560,6 +560,17 @@ def _probe(port: int) -> dict:
                 "(document.querySelector('#chtest')||{}).textContent||''")
             box["chA2aTitle"] = win.evaluate_js(
                 "(document.querySelector('#chtitle')||{}).textContent||''")
+            # 第84轮：多了一格「同步等多久」（block_wait）。判据同样是**几何** ——
+            # 「画了但被样式藏住」在源码里与「没画」长得一模一样。
+            box["chA2aWaitVal"] = win.evaluate_js(
+                "(function(){var i=document.querySelector("
+                "'#chfields input[data-k=\"block_wait\"]');"
+                "return i ? i.value : null;})()")
+            box["chA2aWaitShown"] = win.evaluate_js(
+                "(function(){var i=document.querySelector("
+                "'#chfields input[data-k=\"block_wait\"]');"
+                "return !!(i && i.offsetParent!==null"
+                " && i.getBoundingClientRect().height>0);})()")
             # **真看得见吗**（第83轮用户截图就是这三样露在 A2A 抽屉里）。
             # `hidden` 属性一直是 true —— 露出来的是作者样式赢了 UA 的
             # `[hidden]{display:none}`。所以这里只认几何，不认属性。
@@ -831,8 +842,13 @@ def _judge(r: dict, box: dict, disk: dict, api: dict) -> list[dict]:
         {"name": "微信那页的说明字真写进去了（扫码提示，不是空行）",
          "ok": "再点一次" in str(box.get("chWxNote")),
          "detail": str(box.get("chWxNote"))[:80]},
-        {"name": "A2A 那页四个字段（registry / 卡片名 / 对外地址 / 固定端口）",
-         "ok": box.get("chA2aFields") == 4, "detail": str(box.get("chA2aFields"))},
+        {"name": "A2A 那页五个字段（registry / 卡片名 / 对外地址 / 固定端口 / 同步等多久）",
+         "ok": box.get("chA2aFields") == 5, "detail": str(box.get("chA2aFields"))},
+        # 第84轮：用户问「为什么说话像卡住，直到回复才恢复」。等多久本来写死在
+        # 代码里（45 秒），现在它是**人能改的一格** —— 画不出来就等于还是写死的。
+        {"name": "A2A 那页真有「同步等多久」一格（留空 = 45，0 = 只回 working）",
+         "ok": box.get("chA2aWaitShown") is True,
+         "detail": f"val={box.get('chA2aWaitVal')!r}"},
         {"name": "A2A 的状态行是服务端说的实况：真页面里带着 9100–10000 的端口",
          "ok": (box.get("chA2aInfoShown") is True
                 and "监听" in str(box.get("chA2aInfo"))

@@ -3510,6 +3510,261 @@ def _run() -> int:
     check("群聊那句话有了自己的位置（服务端的 room_note 由页面搬上屏）",
           'id="chroomnote"' in html and "f.room_note" in html, "")
 
+    print("[14i] A2A：等不等由调用方说了算（blocking / 回调地址 / block_wait）")
+    # 用户原话：「为什么我和workspace小助理说话像是卡住，直到给我回复才恢复」。
+    # 真因不是小助理慢，是**每个 message/send 都无条件等满 45 秒**：答复在 45 秒内
+    # 到，就干等答复；不到，就干等超时。中间没有第三条路 —— 因为三条能给出中间态的
+    # 路当时全堵着（没流式、没回调、也不读对面的 blocking）。这一节验的就是
+    # 「这一句话由谁决定」，四条判据各占一条：
+    #   显式 blocking   说了就照办
+    #   登记了回调      **缺省不等**（结论一会儿 POST 过去）
+    #   两样都没有      等，但**有界**（block_wait，面板可配）
+    #   等不到          回 working，任务继续跑，tasks/get 仍拿得到结论
+    from http.server import BaseHTTPRequestHandler as _WBase
+    from http.server import ThreadingHTTPServer as _WSrv
+    from urllib.request import Request as _WReq
+    from urllib.request import urlopen as _WOpen
+
+    _w_dir = Path(tempfile.mkdtemp(prefix="aw-a2a-wait-"))
+    # 收端是一个**真** HTTP 服务：回调这件事要么真被 POST 过去了，要么就是没做完。
+    # `plan` 决定它怎么答（500 / 400 / 200），于是「重试」与「4xx 不重放」不用等真超时。
+    _w_box = {"calls": [], "plan": []}
+    _W_DELAY = 0.6                      # 小助理「想」0.6 秒才答：够快，也够分得开
+
+    class _WH(_WBase):
+        def log_message(self, *a):      # noqa: D401 - 门里不要访问日志
+            pass
+
+        def do_POST(self):              # noqa: N802 - 标准库约定
+            n = int(self.headers.get("content-length") or 0)
+            raw = self.rfile.read(n) if n else b"{}"
+            try:
+                body = json.loads(raw.decode("utf-8", "replace"))
+            except ValueError:
+                body = {}
+            _w_box["calls"].append({
+                "token": self.headers.get("X-A2A-Notification-Token") or "",
+                "state": ((body.get("status") or {}).get("state") or ""),
+                "text": json.dumps(body, ensure_ascii=False)[:400],
+            })
+            code = _w_box["plan"].pop(0) if _w_box["plan"] else 200
+            self.send_response(code)
+            self.send_header("content-length", "0")
+            self.end_headers()
+
+    _w_srv = _WSrv(("127.0.0.1", 0), _WH)
+    _w_srv.daemon_threads = True
+    threading.Thread(target=_w_srv.serve_forever, daemon=True).start()
+    _w_url = f"http://127.0.0.1:{_w_srv.server_address[1]}/push"
+
+    # 小助理：0.6 秒后把答案写回同一个 task（与总管那条链同形：send_text 认票据）。
+    _w_chan = _a2a.A2A(
+        "a2a", {"_data_dir": str(_w_dir), "_state_dir": str(_w_dir / "channels"),
+                "registry": "http://127.0.0.1:9", "enabled": True},
+        on_message=lambda msg: threading.Timer(
+            _W_DELAY, _w_chan.send_text, args=(msg, "答案到了")).start())
+    threading.Thread(target=_w_chan.run, daemon=True).start()
+    _w_deadline = time.time() + 15
+    while not _w_chan._port and time.time() < _w_deadline:
+        time.sleep(0.02)
+    _w_rpc = _w_chan._base + "/a2a"
+    _w_seq = [0]
+
+    def _w_call(method, params):
+        body = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
+        req = _WReq(_w_rpc, data=json.dumps(body).encode(),
+                    headers={"content-type": "application/json"})
+        try:
+            return json.loads(_WOpen(req, timeout=30).read())
+        except Exception as exc:        # noqa: BLE001
+            return {"error": {"code": 0, "message": f"{type(exc).__name__}: {exc}"}}
+
+    def _w_send(text, configuration=None):
+        _w_seq[0] += 1
+        params = {"message": {"role": "user", "messageId": f"m{_w_seq[0]}",
+                              "parts": [{"kind": "text", "text": text}]}}
+        if configuration is not None:
+            params["configuration"] = configuration
+        started = time.time()
+        return _w_call("message/send", params), time.time() - started
+
+    def _w_until(fn, seconds=6.0):
+        deadline = time.time() + seconds
+        while time.time() < deadline:
+            if fn():
+                return True
+            time.sleep(0.05)
+        return False
+
+    try:
+        # ---- 1) blocking=false：立刻回 working，任务继续跑 -------------------
+        _ans, _took = _w_send("跑久一点", {"blocking": False})
+        _task = (_ans.get("result") or {})
+        check("blocking=false：**立刻**回 working（不再干等答复才恢复）",
+              _took < _W_DELAY * 0.6
+              and _task.get("status", {}).get("state") == "working",
+              f"{_took:.2f}s / {json.dumps(_ans, ensure_ascii=False)[:200]}")
+        check("立刻回的 working 带着「已收到，开始处理」（第一帧不该没有任何细节）",
+              "已收到" in json.dumps(_task.get("status", {}), ensure_ascii=False),
+              json.dumps(_task.get("status"), ensure_ascii=False)[:200])
+        _tid = str(_task.get("id") or "")
+        _late = {}
+
+        def _settled():
+            nonlocal _late
+            _late = (_w_call("tasks/get", {"id": _tid}).get("result") or {})
+            return _late.get("status", {}).get("state") == "completed"
+
+        check("回了 working 之后任务照样跑完：一次 tasks/get 就拿到结论",
+              _w_until(_settled) and "答案到了" in json.dumps(_late, ensure_ascii=False),
+              json.dumps(_late, ensure_ascii=False)[:200])
+
+        # ---- 2) 两样都没给：**等**（这类客户端拿到 working 就再也不问了） ----
+        _ans, _took = _w_send("慢慢答")
+        _task = (_ans.get("result") or {})
+        check("既不 blocking、也没登记回调 → 等（回 working 等于把结论丢进没人读的地方）",
+              _took >= _W_DELAY * 0.8
+              and _task.get("status", {}).get("state") == "completed",
+              f"{_took:.2f}s / state={_task.get('status', {}).get('state')}")
+
+        # ---- 3) 登记了回调：**缺省不等**，终态真 POST 过去 -------------------
+        _w_box["calls"].clear()
+        _w_box["plan"] = []
+        _ans, _took = _w_send("回调那条", {
+            "pushNotificationConfig": {"url": _w_url, "token": "tok-1"}})
+        _task = (_ans.get("result") or {})
+        check("登记了回调地址 → **缺省不等**（结论一会儿 POST 过去，等它只是白占连接）",
+              _took < _W_DELAY * 0.6
+              and _task.get("status", {}).get("state") == "working",
+              f"{_took:.2f}s / {json.dumps(_ans, ensure_ascii=False)[:160]}")
+        check("终态真的 POST 过去了（真 HTTP 收端收到，不是「日志里说发了」）",
+              _w_until(lambda: bool(_w_box["calls"]))
+              and _w_box["calls"][0]["state"] == "completed"
+              and "答案到了" in _w_box["calls"][0]["text"],
+              str(_w_box["calls"][:1])[:300])
+        check("回调带着 X-A2A-Notification-Token（登记时给的 token 原样走这个头）",
+              bool(_w_box["calls"]) and _w_box["calls"][0]["token"] == "tok-1",
+              str([c["token"] for c in _w_box["calls"]]))
+
+        # ---- 4) blocking=true：**即使登记了回调也等**（显式说了要什么就照办）--
+        _w_box["calls"].clear()
+        _w_box["plan"] = []
+        _ans, _took = _w_send("既要等也要回调", {
+            "blocking": True,
+            "pushNotificationConfig": {"url": _w_url, "token": "tok-2"}})
+        _task = (_ans.get("result") or {})
+        check("blocking=true 时即使登记了回调也等（显式 blocking 优先于「缺省」）",
+              _took >= _W_DELAY * 0.8
+              and _task.get("status", {}).get("state") == "completed",
+              f"{_took:.2f}s / state={_task.get('status', {}).get('state')}")
+
+        # ---- 5) 5xx 重试；4xx 不重放 ----------------------------------------
+        _w_box["calls"].clear()
+        _w_box["plan"] = [500, 500, 200]
+        _w_send("重试那条", {"blocking": False,
+                            "pushNotificationConfig": {"url": _w_url}})
+        check("5xx 会重试（两次拒收之后第三次送达）",
+              _w_until(lambda: len(_w_box["calls"]) >= 3, 8.0),
+              f"{len(_w_box['calls'])} 次：{[c['state'] for c in _w_box['calls']]}")
+        _w_box["calls"].clear()
+        _w_box["plan"] = [400, 200]
+        _w_send("被拒那条", {"blocking": False,
+                            "pushNotificationConfig": {"url": _w_url}})
+        _w_until(lambda: bool(_w_box["calls"]), 6.0)
+        time.sleep(0.6)                 # 够等到「第二次」出现（如果它会重放）
+        check("4xx 是**对方明确拒收**，不重放（重试只会把同一个拒绝播几遍）",
+              len(_w_box["calls"]) == 1,
+              f"{len(_w_box['calls'])} 次：{_w_box['calls'][:2]}")
+
+        # ---- 6) 地址非法：当场 -32602 --------------------------------------
+        _ans, _took = _w_send("坏地址", {"pushNotificationConfig": {"url": "ftp://x/y"}})
+        check("回调地址不是 http(s) → **当场** -32602（宁可登记就失败，也别承诺一个收不到的结果）",
+              ((_ans.get("error") or {}).get("code") == -32602),
+              json.dumps(_ans, ensure_ascii=False)[:200])
+
+        # ---- 7) 三件套 + 方言 + credentials 只进不出 ------------------------
+        _set = _w_call("CreateTaskPushNotificationConfig", {
+            "taskId": _tid,
+            "pushNotificationConfig": {"url": _w_url, "token": "t9",
+                                       "authentication": {"credentials": "Bearer sec"}}})
+        check("1.x 方言 CreateTaskPushNotificationConfig 也认（一套语义，两套写法）",
+              (_set.get("result") or {}).get("pushNotificationConfig", {}).get("token") == "t9",
+              json.dumps(_set, ensure_ascii=False)[:200])
+        _got = _w_call("GetTaskPushNotificationConfig", {"taskId": _tid})
+        _got_txt = json.dumps(_got, ensure_ascii=False)
+        check("get 只回 url + token：credentials **只进不出**（它是一份凭据）",
+              "Bearer sec" not in _got_txt and "authorization" not in _got_txt
+              and "t9" in _got_txt, _got_txt[:200])
+        _del = _w_call("tasks/pushNotificationConfig/delete", {"taskId": _tid})
+        check("delete 幂等：撤掉之后再撤一次也是成功",
+              (_del.get("result") or {}).get("taskId") == _tid
+              and ((_w_call("tasks/pushNotificationConfig/delete",
+                            {"taskId": _tid}).get("result") or {}).get("taskId") == _tid),
+              json.dumps(_del, ensure_ascii=False)[:160])
+        _gone = _w_call("tasks/pushNotificationConfig/get", {"taskId": _tid})
+        _gone_err = _gone.get("error") or {}
+        check("撤掉之后 get 说的是「没有登记回调地址」，不是「没有这个任务」",
+              _gone_err.get("code") == -32001 and "回调" in str(_gone_err.get("message")),
+              json.dumps(_gone, ensure_ascii=False)[:200])
+        _lst = _w_call("tasks/pushNotificationConfig/list", {"taskId": _tid})
+        check("list 如实拒（一个任务只有一个回调地址，列出来永远是那一条）",
+              ((_lst.get("error") or {}).get("code") == -32601),
+              json.dumps(_lst, ensure_ascii=False)[:200])
+
+        # ---- 8) block_wait=0：连「没登记回调」也不等 ------------------------
+        _w0 = _a2a.A2A(
+            "a2a", {"_data_dir": str(_w_dir), "_state_dir": str(_w_dir / "channels"),
+                    "registry": "http://127.0.0.1:9", "enabled": True,
+                    "block_wait": "0"},
+            on_message=lambda msg: threading.Timer(
+                _W_DELAY, _w0.send_text, args=(msg, "答案到了")).start())
+        threading.Thread(target=_w0.run, daemon=True).start()
+        _w_deadline = time.time() + 15
+        while not _w0._port and time.time() < _w_deadline:
+            time.sleep(0.02)
+        _w0_rpc = _w0._base + "/a2a"
+        _t0 = time.time()
+        try:
+            _body = {"jsonrpc": "2.0", "id": 1, "method": "message/send",
+                     "params": {"message": {"role": "user", "messageId": "m0",
+                                            "parts": [{"kind": "text", "text": "不等"}]}}}
+            _r0 = json.loads(_WOpen(_WReq(
+                _w0_rpc, data=json.dumps(_body).encode(),
+                headers={"content-type": "application/json"}), timeout=30).read())
+        except Exception as _exc:       # noqa: BLE001
+            _r0 = {"error": f"{type(_exc).__name__}: {_exc}"}
+        _took0 = time.time() - _t0
+        check("block_wait=0：连「没登记回调」也不等（面板填 0 = 我只回 working，客户端自己轮询）",
+              _took0 < _W_DELAY * 0.6
+              and ((_r0.get("result") or {}).get("status", {}).get("state") == "working"),
+              f"{_took0:.2f}s / {json.dumps(_r0, ensure_ascii=False)[:160]}")
+        _w0.stop()
+
+        # ---- 9) 卡片：说了就得做 -------------------------------------------
+        _c84 = _a2a.card(Path("."), name="x", base="http://127.0.0.1:9100")
+        check("卡片 capabilities.pushNotifications 是 true（与 streaming:false 同一条规矩：说了就得做）",
+              _c84["capabilities"]["pushNotifications"] is True
+              and _c84["capabilities"]["streaming"] is False,
+              str(_c84["capabilities"]))
+        check("_client_waits 的缺省与显式值都对（判据是纯函数，门能直接断言）",
+              _a2a._client_waits({}, push=True) is False
+              and _a2a._client_waits({}, push=False) is True
+              and _a2a._client_waits({"blocking": False}) is False
+              and _a2a._client_waits({"blocking": "false"}) is False
+              and _a2a._client_waits({"blocking": True}, push=True) is True,
+              "")
+    finally:
+        try:
+            _w_chan.stop()
+        except Exception:               # noqa: BLE001
+            pass
+        try:
+            _w_srv.shutdown()
+            _w_srv.server_close()
+        except Exception:               # noqa: BLE001
+            pass
+        shutil.rmtree(_w_dir, ignore_errors=True)
+
     print("[14c] 模型层错误**原样透传** —— 不挑字段、不拼接、不改写")
     # 判据：错误从产生它的那一层到屏幕，只允许一件事 —— 序列化成文本。
     # 以前 errText 写 `e.message || e.code`：data.reason / retryable / detail 全丢，
