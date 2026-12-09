@@ -851,8 +851,10 @@ registry（ADP，`A2A Auto Discover`）。
 - 只有 `EADDRINUSE` 才跳过；`EACCES` 直接抛 —— 否则试满 1001 个端口，人只看到「全占满了」。
 - **Windows 上不开 `SO_REUSEADDR`**：两平台语义不同，开着会让两个进程同时绑同一个端口
   （那就轮到「注册了两个地址」了）。
-- 显式端口为什么**不许偷偷换一个**：registry 的 id 是 `url` 派生的，端口一漂就是**一条新记录**
-  + 一条孤儿。想稳定 id，就把端口钉死。
+- 显式端口为什么**不许偷偷换一个**：registry 的去重键是**归一化 URL**（README §5.2），
+  `id` 是它生成的**不透明句柄**（不是 url 派生的 —— 第82轮对着真 OACP 实测：同一 URL 重注册
+  会替换旧条目并换一个新 id）。端口一漂 = 换了 URL = 多出一条记录，旧那条只能靠 `manageToken`
+  删；**想要「重启后还是同一条」，就把端口钉死**。
 - 状态落 `channels/a2a.json`：`port / advertise / id / manage_token`（原子写，坏 JSON 当没写过）。
 
 ### 20.3 注册状态机（时序就是判据）
@@ -891,8 +893,8 @@ registry（ADP，`A2A Auto Discover`）。
 | `version` | 产品版本（`version.version()`） | **不写内核版本**：那是另一条线 |
 | `url` / `supportedInterfaces` | `http://127.0.0.1:<port>/a2a`, `JSONRPC` | 一处算 |
 | `capabilities.streaming` | `false` | 这一版没有 `message/stream`；`message/stream` 真回 `-32601` |
-| `defaultInputModes` | `text/plain` + `image/*` | 产品真能收图 |
-| `defaultOutputModes` | `text/plain` + `application/octet-stream` | 产品真能回文件 |
+| `defaultInputModes` | `text/plain` | 这一版 RPC **只收文字 part**；收图是 IM 那条路的事（§14），A2A 上还没做 |
+| `defaultOutputModes` | `text/plain` | 回话与它点名的文件都在文字里说；等真能回二进制 part 再写进卡 |
 | `skills[].id` | `agentworkspace.task` | 别与内核的 `openthree.task` 混成一堆 |
 
 ### 20.6 设置面板：四格 + 一行只读
@@ -925,5 +927,7 @@ registry（ADP，`A2A Auto Discover`）。
 
 - **流式**（`message/stream`）与 pushNotification：卡上说 `streaming:false`，就不假装支持。
 - **TLS / 反代**：这一版只监听回环。跨机互通要配 `advertise` + 自己那层反代。
+- **文件 part 的收发**：`message/send` 只收 `{"kind":"text"}`；回话只发 text part。
+  模型那边能写文件，但 A2A 上还没把文件当 part 送出去（卡片也就没声明）。
 - **不替人删旧条目**：只有「旧卡片地址已经死了」才 `DELETE`（带 `X-ADP-Token`）。旧地址还活着
   = 大概率是同一台机上另一个实例，删掉会毁掉它的注册。

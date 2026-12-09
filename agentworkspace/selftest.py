@@ -3158,6 +3158,12 @@ def _run() -> int:
           _a2a_state.get("id") == "a_0123456789abcdef"
           and _a2a_state.get("card_endpoint", "").endswith("/agent-card.json"),
           str(_a2a_state)[:200])
+    # manageToken 只在 **201** 那一次出现，spec 明说**不轮换** —— 所以它必须落盘。
+    # 丢了它 = 地址漂移时删不掉旧条目，registry 里会一直躺着一条死地址。
+    # 这条是第82轮对着**真** OACP 试的时候才补上的：我自己的探针读错键名，
+    # 结果真注册上去的那一条再也删不掉了。
+    check("落盘里带着 manageToken（删旧条目全靠它 —— 丢了就永远删不掉）",
+          _a2a_state.get("token") == "tok-1", str(_a2a_state)[:200])
 
     _a2a_body = {"jsonrpc": "2.0", "id": 1, "method": "message/send",
                  "params": {"message": {"kind": "message", "role": "user",
