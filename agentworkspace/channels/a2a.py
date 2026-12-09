@@ -277,6 +277,30 @@ def _agent_message(text: str, context: str = "") -> dict:
     }
 
 
+def _replace(tmp: str, path: Path, tries: int = 4) -> None:
+    """把临时文件换上去；**撞上「目标正被读走」就重试**，别把这一笔账丢掉。
+
+    Windows 上 ``os.replace`` 在目标被别的句柄打开时会抛 ``PermissionError``
+    （第83轮实测：一边读一边换，写 400 次里 198 次失败，读的一侧还有 29 次连
+    文件都打不开）。丢掉这一次写入的代价不是「慢一点」，而是 **manageToken
+    没落盘 → 地址漂移时删不掉旧条目**（第82轮专门为它写过一条门）。
+
+    重试的判据是「有读者，但他们都是短命的」：读一次状态文件是毫秒级的事，所以
+    四次、间隔 50/100/150ms 足够；超过还失败就如实抛给调用方 —— 那已经不是撞车，
+    是目录权限或磁盘的问题。
+    """
+    last: Optional[OSError] = None
+    for i in range(max(1, int(tries))):
+        try:
+            os.replace(tmp, path)
+            return
+        except OSError as exc:
+            last = exc
+            time.sleep(0.05 * (i + 1))
+    if last is not None:
+        raise last
+
+
 class Task:
     """一次问话。**结算一次**：completed / failed / canceled 之后再来的回答不要了。
 
@@ -763,14 +787,20 @@ class A2A(Channel):
 
     def _write_state(self, one: dict) -> None:
         path = self._state_path()
+        tmp = ""
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
             fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".a2a-", suffix=".json")
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 json.dump(one, fh, ensure_ascii=False, indent=2)
                 fh.write("\n")
-            os.replace(tmp, path)
+            _replace(tmp, path)
         except OSError as exc:              # 落不了盘只影响「删旧条目」，不影响服务
+            if tmp:
+                try:
+                    os.unlink(tmp)          # 别把半截临时文件留在 channels/ 里
+                except OSError:
+                    pass
             self.log.warning("A2A 状态写不下去：%s", exc)
 
     def _register_loop(self) -> None:

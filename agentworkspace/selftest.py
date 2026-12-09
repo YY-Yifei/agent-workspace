@@ -3384,6 +3384,40 @@ def _run() -> int:
         check("面板那一行说出「这一轮在做什么」（注册状态之外的第二件事）",
               "正在做" in _chan.describe() and "已收到" in _chan.describe(),
               _chan.describe())
+        # 状态落盘要扛得住「目标正被读走」：Windows 上 os.replace 撞上读者会抛
+        # PermissionError（第83轮实测：写 400 次里 198 次失败）。判据是「前两次
+        # 失败、第三次成功」—— 能写成，就说明它真的重试了，而不是等运气。
+        _old_replace = _a2a.os.replace
+        _tries = {"n": 0}
+
+        def _flaky(src_path, dst_path):
+            _tries["n"] += 1
+            if _tries["n"] < 3:
+                raise PermissionError(13, "目标正被占用")
+            return _old_replace(src_path, dst_path)
+
+        _a2a.os.replace = _flaky
+        try:
+            _chan._write_state({"id": "a_x", "token": "tok-1"})
+        finally:
+            _a2a.os.replace = _old_replace
+        _pol = json.loads((_a2a_in / "channels" / "a2a.json").read_text(encoding="utf-8"))
+        check("状态落盘撞上「目标正被读走」会重试（丢了 manageToken = 旧条目永远删不掉）",
+              _pol.get("id") == "a_x" and _tries["n"] == 3,
+              f"{_tries} / {_pol}")
+
+        def _always(src_path, dst_path):
+            raise PermissionError(13, "一直被占用")
+
+        _a2a.os.replace = _always
+        try:
+            _chan._write_state({"id": "a_y", "token": "tok-2"})
+        finally:
+            _a2a.os.replace = _old_replace
+        _pol2 = json.loads((_a2a_in / "channels" / "a2a.json").read_text(encoding="utf-8"))
+        _left = list((_a2a_in / "channels").glob(".a2a-*.json"))
+        check("重试用尽时不假装写成（旧内容还在、半截临时文件不留在目录里）",
+              _pol2.get("id") == "a_x" and _left == [], f"{_pol2} / {_left}")
     finally:
         shutil.rmtree(_a2a_in, ignore_errors=True)
 
