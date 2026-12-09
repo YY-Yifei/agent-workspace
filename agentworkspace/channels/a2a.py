@@ -31,6 +31,19 @@
     → 事件流对账 → ``send_text()`` 把正文写回**同一个 task** → HTTP 答复
 
 所以这里不重写投递、不重写会话、不重写超时：那些判据只有一处。
+
+**第83轮补的两件事**（都是「协议允许、而这一版之前没做」）：
+
+1. **过程显形**：task 的 ``status`` 就是这个频道的状态位（与钉钉的 AI 卡片同构），
+   所以「第几步、刚跑完哪个工具」写进 ``status.message`` + ``metadata`` —— 一次
+   ``tasks/get`` 就看得见。仍然**没有流式**：``message/stream`` 一律拒，卡片上
+   ``capabilities.streaming`` 也写着 false（说了就得真能推，这是卡片第一个
+   不许撒谎的字段）。
+2. **图与文件**：进来的图交给视觉模型（``msg["images"]``，与 IM 那两条同一条路），
+   进来的文件落 ``assets/`` 并把路径写进正文（它要用就去读），出去的文件由
+   ``send_media`` 写进 artifact 的 file part。**只认内联 base64**：``http(s)``
+   的 URI 一律不取 —— 一个无鉴权端点 + 服务端主动取任意 URL，等于把内网暴露给
+   任何能发消息的人（openthree 的同一条判据）。
 """
 
 from __future__ import annotations
@@ -50,6 +63,8 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 from urllib.parse import urlsplit
 
+from .. import media as mediamod
+from . import assets as assetsmod
 from .base import Channel
 from .net import HttpError, get_json, post_json_status
 
@@ -61,6 +76,12 @@ CARD_PATH = "/.well-known/agent-card.json"
 RPC_PATH = "/a2a"
 SKILL_ID = "agentworkspace.task"
 PROTOCOL_VERSION = "0.3.0"
+TEXT_MODE = "text/plain"
+#: 通用二进制（A2A 的 file part 没有更细的类型约定）。
+FILE_MODE = "application/octet-stream"
+#: 卡片声明的图片类型 —— **从 ``media.sniff`` 那张表来**，不是手写一份：
+#: 判不出 Magic Bytes 的类型，收下也进不了模型，声明它只会让人白试一次。
+IMAGE_MODES = tuple(mediamod.EXT)
 
 #: 一次同步答复最多等多久。等不到就回 ``working`` —— 客户端可以 ``tasks/get`` 接着问。
 #: 45 秒是**客户端耐心**，不是模型能力：小助理一轮可能跑几分钟，卡在这里不礼貌。
@@ -75,6 +96,15 @@ CHECK_EVERY = 240.0
 MAX_BODY = 1 << 20
 #: 内存里最多留多少个 task（``tasks/get`` 要能查回刚才那几个）。
 KEEP_TASKS = 200
+#: 一条 ``message/send`` 里最多收几份附件（图 + 文件一起算）。
+MAX_INPUT_ITEMS = 6
+#: 单份附件的硬上限（**base64 解开之后**的字节数）：内联 base64 先到内存再到磁盘，
+#: 所以这道闸必须在解码前就算得出来（``len(b64) // 4 * 3``）。
+MAX_INPUT_BYTES = 8 << 20
+#: 一份答复最多带几个文件 / 合计多少字节。**有上限不是小气**：task 表留 200 条，
+#: 一条 20 MB 的答复 × 200 就是 GB 级常驻内存 —— 而这是一个要跑几天的常驻进程。
+MAX_OUT_FILES = 5
+MAX_OUT_BYTES = 20 << 20
 
 
 class PortBusy(RuntimeError):
@@ -113,7 +143,11 @@ def card(root: Path, *, name: str = "", base: str = "", version: str = "") -> di
     卡片里只出现 ``base + /a2a`` —— 两处各算一遍地址，迟早有一处忘（这是老毛病）。
 
     ``capabilities.streaming`` 说 **false**：这一版没有 ``message/stream``。
-    写 true 就得真能推 —— 卡片上第一个不许撒谎的字段就是这个。
+    写 true 就得真能推 —— 卡片上第一个不许撒谎的字段就是这个。过程照样看得见，
+    只是走 ``status.message`` + ``metadata``（``tasks/get`` 一次的答复里就有）。
+
+    输入输出的那两组是**真能力**：图交给视觉模型、文件落 ``assets/``、答复里的
+    附件写进 artifact 的 file part。
     """
     root = Path(root)
     who = str(name or "").strip() or f"{root.name} · 小助理"
@@ -134,13 +168,17 @@ def card(root: Path, *, name: str = "", base: str = "", version: str = "") -> di
         ],
         "capabilities": {"streaming": False, "pushNotifications": False,
                          "stateTransitionHistory": False},
-        "defaultInputModes": ["text/plain"],
-        "defaultOutputModes": ["text/plain"],
+        # **声明的就是真能收的**：图片那几种来自 ``media.sniff`` 的那张表
+        # （判得出什么就收什么），文件走 ``assets/``；出去的是文字 + 文件 part。
+        # 多写一种 = 严格客户端按卡片发过来然后拿到一句拒绝（卡片不许撒谎）。
+        "defaultInputModes": [TEXT_MODE, *IMAGE_MODES],
+        "defaultOutputModes": [TEXT_MODE, FILE_MODE],
         "skills": [
             {
                 "id": SKILL_ID,
                 "name": who,
-                "description": "把一句话交给小助理去做，回来是一段文字（加它点名的文件）。",
+                "description": ("把一句话（可带图与文件）交给工作区的小助理去做，"
+                                "回来是一段文字加它点名的文件；过程在 status 里。"),
                 "tags": ["workspace", "assistant", "a2a"],
             },
         ],
@@ -218,6 +256,16 @@ def _iso(stamp: float) -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(stamp))
 
 
+def _span(seconds: float) -> str:
+    """秒数 → 人一眼读得懂的时长：``42s`` / ``1m20s`` / ``2h05m``（openthree 同一把尺）。"""
+    left = max(0, int(seconds))
+    if left < 60:
+        return f"{left}s"
+    if left < 3600:
+        return f"{left // 60}m{left % 60:02d}s"
+    return f"{left // 3600}h{(left % 3600) // 60:02d}m"
+
+
 def _agent_message(text: str, context: str = "") -> dict:
     """小助理说的一句话（A2A 的 ``Message`` 形状）。"""
     return {
@@ -238,7 +286,8 @@ class Task:
     """
 
     __slots__ = ("id", "context", "state", "text", "error", "opened", "closed",
-                 "files", "event", "canceled")
+                 "files", "event", "canceled", "lock",
+                 "activity", "activity_at", "steps", "file_bytes")
 
     def __init__(self, task_id: str, context: str) -> None:
         self.id = task_id
@@ -251,6 +300,16 @@ class Task:
         self.files: list = []
         self.event = threading.Event()
         self.canceled = False
+        # 一把锁：**写的一方在总管线程，读的一方在 HTTP 线程**。没有它，
+        # `tasks/get` 会读到「completed + 空 artifacts」这种撕裂态（面板上就是
+        # 一片空白，而真相是刚答完）。
+        self.lock = threading.RLock()
+        # 状态位上的「现在在做什么」（`status.message` + `metadata` 都读它）。
+        self.activity = ""
+        self.activity_at = 0.0
+        self.steps = 0
+        # 附件字节数（预算用；条数走 len(self.files)）。
+        self.file_bytes = 0
 
     # -- 迁移 ---------------------------------------------------------
     def working(self) -> None:
@@ -285,32 +344,91 @@ class Task:
         self.event.set()
         return True
 
-    def attach(self, name: str, data: bytes) -> None:
-        """加一个文件部件（base64 内联，**不落盘**：A2A 的 file part 就是这样传的）。"""
-        if self.canceled:
-            return
-        self.files.append({
-            "name": str(name or "file"),
-            "bytes": base64.b64encode(bytes(data or b"")).decode("ascii"),
-        })
+    def note(self, text: str, *, step: bool = False) -> bool:
+        """写一帧**进展**（还在跑的时候）→ ``(写进去了没有)``。
+
+        与 :meth:`settle` 只差一件事：它不结算。``status.message`` 是 A2A 里
+        「过程」的频道（openthree 的 ``_Echo`` 是同一件事），终态之后一律不改 ——
+        一个已经 completed 的 task 还长出一句「第 5 步」，读的人只会更糊涂。
+
+        观察者必须**立刻返回**：这里只做一次持锁赋值，没有任何 IO。
+        """
+        line = str(text or "").strip()
+        if not line:
+            return False
+        with self.lock:
+            if self.closed or self.canceled:
+                return False
+            self.activity = line
+            self.activity_at = time.time()
+            if step:
+                self.steps += 1
+            return True
+
+    def metadata(self) -> dict:
+        """``metadata`` 那一格（协议允许任意对象）：给人看的进度摘要，没东西就空。"""
+        if not self.activity:
+            return {}
+        return {
+            "activity": self.activity,
+            "steps": int(self.steps),
+            "elapsed": _span(self.activity_at - self.opened),
+            "updated": _iso(self.activity_at),
+        }
+
+    def attach(self, name: str, data: bytes) -> tuple[bool, str]:
+        """加一个文件部件 → ``(加进去了没有, 原因)``。
+
+        base64 内联、**不落盘**（A2A 的 file part 就是这样传的）。有上限，而且
+        超了就**如实说**：悄悄丢掉一个文件，人只会以为「它说发了」。
+        """
+        blob = bytes(data or b"")
+        shown = assetsmod.safe_name(name) or "file"
+        if not blob:
+            return False, f"「{shown}」是空的，没带出去"
+        with self.lock:
+            if self.canceled:
+                return False, "这个任务已经取消了"
+            if len(self.files) >= MAX_OUT_FILES:
+                return False, (f"这次答复已经有 {MAX_OUT_FILES} 个附件，"
+                               f"「{shown}」没带出去")
+            if self.file_bytes + len(blob) > MAX_OUT_BYTES:
+                return False, (f"附件合计超过 {MAX_OUT_BYTES} 字节，"
+                               f"「{shown}」没带出去")
+            self.files.append({
+                "name": shown,
+                "bytes": base64.b64encode(blob).decode("ascii"),
+            })
+            self.file_bytes += len(blob)
+        return True, ""
 
     def as_dict(self) -> dict:
-        status: Dict[str, Any] = {"state": self.state, "timestamp": _iso(self.opened)}
-        if self.closed:
-            status["timestamp"] = _iso(self.closed)
-        if self.state == "failed" and self.error:
-            status["message"] = _agent_message(self.error, self.context)
-        out: Dict[str, Any] = {"kind": "task", "id": self.id,
-                               "contextId": self.context, "status": status}
-        parts = []
-        if self.text:
-            parts.append({"kind": "text", "text": self.text})
-        for one in self.files:
-            parts.append({"kind": "file",
-                          "file": {"name": one["name"], "bytes": one["bytes"]}})
-        if parts:
-            out["artifacts"] = [{"artifactId": f"{self.id}-1", "parts": parts}]
-        return out
+        """对外的 task 视图。**整份在锁里拼**：拼一半被另一条线程改掉，
+        读到的就是「completed + 空 artifacts」那种撕裂态。"""
+        with self.lock:
+            status: Dict[str, Any] = {"state": self.state,
+                                      "timestamp": _iso(self.closed or self.opened)}
+            # 过程中与失败时都说一句话：status.message 是「过程」的频道。
+            # **成功时不写正文** —— 正文永远在 artifacts 里（OACP 的卡片客户端
+            # 只从那里取文本；两处都写会让人看见两遍）。
+            if self.state == "failed" and self.error:
+                status["message"] = _agent_message(self.error, self.context)
+            elif self.state == "working" and self.activity:
+                status["message"] = _agent_message(self.activity, self.context)
+            out: Dict[str, Any] = {"kind": "task", "id": self.id,
+                                  "contextId": self.context, "status": status}
+            meta = self.metadata()
+            if meta:
+                out["metadata"] = meta
+            parts = []
+            if self.text:
+                parts.append({"kind": "text", "text": self.text})
+            for one in self.files:
+                parts.append({"kind": "file",
+                              "file": {"name": one["name"], "bytes": one["bytes"]}})
+            if parts:
+                out["artifacts"] = [{"artifactId": f"{self.id}-1", "parts": parts}]
+            return out
 
 
 # --------------------------------------------------------------------------- 注册
@@ -482,6 +600,72 @@ class A2A(Channel):
         task = (msg or {}).get("_a2a_task")
         return task if isinstance(task, Task) else None
 
+    def send_progress(self, msg: dict,
+                      text: str = "") -> tuple[bool, Dict[str, Any]]:
+        """「已收到，开始处理」—— A2A **有状态位**（就是 task 的 ``status``）。
+
+        与钉钉那两处同一条判据：有状态位的地方，中间态写进状态位，不另发一条消息
+        （A2A 里也没有「另发一条」这种东西 —— 这里只有 task）。
+        """
+        task = self._task_of(msg)
+        if task is None:
+            return False, {"skipped": "这条消息不是 A2A 进来的"}
+        ok = task.note(str(text or "").strip() or "已收到，开始处理")
+        return bool(ok), {"task": task.id, "state": task.state}
+
+    def note(self, msg: dict, line: str) -> None:
+        """给这条消息的 task 写一帧进展（**只写内存，立刻返回**）。
+
+        由总管的事件循环调（``turn.started`` / ``call.ok`` … 见 ``channels/activity.py``）：
+        频道不认识事件，它只认识「任务 + 一句话」—— 事件怎么翻译成那句话是
+        总管那一层的事（那里已经有一条事件流了，这里不该再订一份）。
+        """
+        task = self._task_of(msg)
+        if task is not None:
+            task.note(line, step=True)
+
+    def _assets_dir(self) -> Path:
+        """收下来的文件落在哪（与钉钉 / 微信同一个媒体仓库：``<工作区>/assets/``）。"""
+        return assetsmod.assets_dir(self.root)
+
+    def _intake(self, files: list) -> tuple[list, list, list]:
+        """进来的附件分流 → ``(进模型的图, 带路径的文件, 说明)``。
+
+        判据是 **magic bytes**（``assets.is_image``），不是对面自称的 mime：
+        一个改名的 PDF 当图塞进模型，那一轮会整轮失败 —— 而人看到的是「它不理我」。
+        """
+        images: list = []
+        saved: list = []
+        notes: list = []
+        accepted = list(files or [])[:MAX_INPUT_ITEMS]
+        extra = len(list(files or [])) - len(accepted)
+        if extra > 0:
+            notes.append(f"（另有 {extra} 份附件未收：一条消息最多收 "
+                         f"{MAX_INPUT_ITEMS} 份）")
+        for one in accepted:
+            data = bytes(one.get("data") or b"")
+            name = str(one.get("name") or "").strip()
+            if not data:
+                continue
+            if len(data) > MAX_INPUT_BYTES:
+                notes.append(f"（「{name or '1 份附件'}」未收：{len(data)} 字节，"
+                             f"超过 {MAX_INPUT_BYTES} 的限额）")
+                continue
+            if assetsmod.is_image(data):
+                mime = mediamod.sniff(data) or str(one.get("mime") or "") or "image/png"
+                images.append({"name": name or f"image.{mediamod.EXT.get(mime, 'bin')}",
+                               "mime": mime, "data": data})
+                continue
+            path, why = assetsmod.save(self._assets_dir(), data, name)
+            if not path:
+                notes.append(why)
+                continue
+            saved.append({"name": name or Path(path).name, "path": path})
+            # 路径进正文：它要用就去读（它读得到工作区里的文件，读不到对方的磁盘）。
+            notes.append(f"（附件「{name or Path(path).name}」已收下，"
+                         f"存在 {path}）")
+        return images, saved, notes
+
     def send_text(self, msg: dict, text: str) -> tuple[bool, Dict[str, Any]]:
         task = self._task_of(msg)
         if task is None:
@@ -498,24 +682,38 @@ class A2A(Channel):
         return ok, {"task": task.id, "state": task.state}
 
     def send_media(self, msg: dict, item: dict) -> tuple[bool, Dict[str, Any]]:
+        """答复里点名的文件 → task 的 artifact（``file part``，base64 内联）。"""
         task = self._task_of(msg)
         if task is None:
             return False, {"skipped": "这条消息不是 A2A 进来的"}
-        task.attach(str(item.get("name") or "file"), item.get("data") or b"")
-        return True, {"task": task.id, "file": str(item.get("name") or "")}
+        ok, why = task.attach(str(item.get("name") or "file"),
+                              item.get("data") or b"")
+        return ok, ({"task": task.id, "file": str(item.get("name") or "")}
+                    if ok else {"error": why})
 
     # ------------------------------------------------------------ 状态读数
     def describe(self) -> str:
         """面板上那一行**只读状态**（人话，一句话）。"""
         if not self._port:
             return ""
+        busy = self._busy_text()
         info = self.info
         if info.get("id"):
             return (f"监听 {self._base}{RPC_PATH} · 已注册 {info['id']}"
-                    f"（{info.get('registry') or '—'}）")
+                    f"（{info.get('registry') or '—'}）{busy}")
         if info.get("error"):
-            return f"监听 {self._base}{RPC_PATH} · 未注册：{info['error']}"
-        return f"监听 {self._base}{RPC_PATH} · 正在注册…"
+            return f"监听 {self._base}{RPC_PATH} · 未注册：{info['error']}{busy}"
+        return f"监听 {self._base}{RPC_PATH} · 正在注册…{busy}"
+
+    def _busy_text(self) -> str:
+        """正在跑的那条任务在做什么（没有就空串）。**只读内存**，够便宜。"""
+        with self._lock:
+            live = [t for t in self._tasks.values() if not t.closed]
+        if not live:
+            return ""
+        one = live[-1]
+        line = one.activity or "处理中"
+        return f" · 正在做：{line}"
 
     def test(self) -> dict:
         """「验一次」：registry 在不在 + 我们那张条在不在（**只问，不改**）。"""
@@ -751,9 +949,22 @@ class A2A(Channel):
 
     def _message_send(self, params: dict) -> dict:
         msg = params.get("message") if isinstance(params.get("message"), dict) else {}
-        text = _text_of(msg)
-        if not text:
-            raise _Rpc(-32602, "message.parts 里没有文字（这一版只收 text/plain）")
+        text, files, notes = parts_of(msg)
+        # 图与文件走两条不同的路（与钉钉 / 微信同一条判据）：图给视觉模型看，
+        # 文件只留一条路径 —— 让模型「读一个 PDF」比「把 PDF 当图塞进去」可靠得多。
+        images, _saved, more = self._intake(files)
+        notes = list(notes) + list(more)
+        if not text and not images:
+            raise _Rpc(-32602, "".join(notes) or "消息里没有可接收的内容")
+        # 说明拼在正文后面：为什么少了一张图，模型和对面都该看见这句话。
+        if notes:
+            text = "\n\n".join([text] + notes).strip()
+        # 历史里**不存 base64**：`tasks/get` 会把整条 task 原样回吐，一张几 MB 的图
+        # 会让此后每次查询都背着它。只留一行占位（与 openthree 同一形状）。
+        if images:
+            stamps = [f"[图片 {i}: {one.get('mime') or 'image'}]"
+                      for i, one in enumerate(images, 1)]
+            text = "\n\n".join([text] + stamps).strip()
         mid = str(msg.get("messageId") or "").strip() or uuid.uuid4().hex
         # 客户端重投同一条：**还它原来那张 task**，而不是再问小助理一遍。
         with self._lock:
@@ -771,6 +982,8 @@ class A2A(Channel):
             "reply_token": task.id,
             "conversation_id": context,
             "user_id": "",
+            # 与 IM 那两条同一个键：桥把它原样交给 Runtime.run(images=…)。
+            "images": images,
             "raw": msg,
             "_a2a_task": task,
         }
@@ -819,21 +1032,85 @@ class _Rpc(Exception):
         self.code = int(code)
 
 
-def _text_of(msg: dict) -> str:
-    """把 A2A 的 ``parts`` 拼成一段文字。**只收 text 部件**（别的这一版不收）。"""
-    parts = msg.get("parts")
+def _b64(text: str) -> bytes:
+    """base64 → 字节。**坏料给空字节**（调用方据此说一句「读不出来」而不是崩）。"""
+    try:
+        return base64.b64decode(str(text or ""), validate=False)
+    except Exception:                       # noqa: BLE001 - 对面给什么都可能
+        return b""
+
+
+def _data_uri(uri: str) -> tuple:
+    """``data:image/png;base64,xxxx`` → ``(字节, mime)``；不是这种形态就 ``(b"", "")``。
+
+    认它，因为它是**内联**的：不联网、不碰内网，与 ``bytes`` 同一个信任级别。
+    """
+    raw = str(uri or "")
+    if not raw.lower().startswith("data:"):
+        return b"", ""
+    head, _, body = raw[5:].partition(",")
+    mime = (head.split(";") or [""])[0]
+    if "base64" in head.lower():
+        return _b64(body), mime
+    from urllib.parse import unquote
+    return unquote(body).encode("utf-8", "replace"), mime
+
+
+def _file_of(raw: dict) -> tuple:
+    """一个 file part 的内容 → ``(字节, mime, 说明)``。
+
+    **只认内联**：``bytes``（0.3）/ ``raw``（1.x）/ ``data:`` URI 都算内联；
+    ``http(s)://`` 一律不取 —— 无鉴权端点 + 服务端主动取任意 URL = 把内网
+    暴露给任何能发消息的人。这条与 openthree 完全相同，不许为了「方便」放宽。
+    """
+    if not isinstance(raw, dict):
+        return b"", "", "（有 1 份附件没收：形状不认）"
+    mime = str(raw.get("mimeType") or raw.get("mime") or "").strip()
+    for key in ("bytes", "raw", "data"):
+        value = raw.get(key)
+        if isinstance(value, str) and value.strip():
+            return _b64(value), mime, ""
+    uri = str(raw.get("uri") or "").strip()
+    if uri:
+        blob, told = _data_uri(uri)
+        if blob:
+            return blob, mime or told, ""
+        return b"", "", "（有 1 份附件没收：只给了 URL，本机不主动下载）"
+    return b"", "", "（有 1 份附件没收：内容读不出来）"
+
+
+def parts_of(msg: dict) -> tuple:
+    """A2A 的 ``parts`` → ``(文字, [附件], [说明])``。
+
+    附件是 ``{"name", "mime", "data"}`` —— 与 IM 那两条收下来的形状一致，
+    所以后面「进模型还是落盘」能共用同一段判据（见 ``A2A._intake``）。
+    """
+    parts = (msg or {}).get("parts")
     if not isinstance(parts, list):
-        return ""
-    out = []
+        return "", [], []
+    texts: list = []
+    files: list = []
+    notes: list = []
     for one in parts:
         if not isinstance(one, dict):
             continue
-        if str(one.get("kind") or "") not in ("text", ""):
+        kind = str(one.get("kind") or one.get("type") or "")
+        if kind in ("text", ""):
+            text = str(one.get("text") or "").strip()
+            if text:
+                texts.append(text)
             continue
-        text = str(one.get("text") or "").strip()
-        if text:
-            out.append(text)
-    return "\n".join(out).strip()
+        if kind not in ("file", "data", "image"):
+            notes.append(f"（有 1 份附件没收：类型是「{kind or '未知'}」）")
+            continue
+        holder = one.get("file") if isinstance(one.get("file"), dict) else one
+        blob, mime, why = _file_of(holder)
+        if why:
+            notes.append(why)
+            continue
+        name = str(holder.get("name") or "").strip() if isinstance(holder, dict) else ""
+        files.append({"name": name, "mime": mime, "data": blob})
+    return "\n".join(texts).strip(), files, notes
 
 
 def _client_name(params: dict) -> str:

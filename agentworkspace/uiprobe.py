@@ -499,6 +499,16 @@ def _probe(port: int) -> dict:
                 "!document.querySelector('#chcfinalwrap')")
             box["chWxNoCardProg"] = win.evaluate_js(
                 "!document.querySelector('#chcprogwrap')")
+            # 第83轮：微信不再声明 at_only（平台不给「谁 @ 了」这个字段），所以那一格
+            # **看不见**。判据用**几何**（offsetParent + 高度），不用 `hidden` 属性：
+            # 第83轮的真事故就是「属性为 true、画面上照样露着」。
+            box["chWxAtShown"] = win.evaluate_js(
+                "(function(){var w=document.querySelector('#chatonlywrap');"
+                "return !!(w && w.offsetParent!==null"
+                " && w.getBoundingClientRect().height>0);})()")
+            box["chWxRoomNote"] = win.evaluate_js(
+                "(function(){var e=document.querySelector('#chroomnote');"
+                "return !!(e && e.offsetParent!==null) ? e.textContent : '';})()")
 
             # ---- 扫码那条路**真跑一遍**（第75轮）--------------------------
             # 事故：进度「正在拿二维码…」被写进 error，前端把「error 非空」当失败，
@@ -550,6 +560,26 @@ def _probe(port: int) -> dict:
                 "(document.querySelector('#chtest')||{}).textContent||''")
             box["chA2aTitle"] = win.evaluate_js(
                 "(document.querySelector('#chtitle')||{}).textContent||''")
+            # **真看得见吗**（第83轮用户截图就是这三样露在 A2A 抽屉里）。
+            # `hidden` 属性一直是 true —— 露出来的是作者样式赢了 UA 的
+            # `[hidden]{display:none}`。所以这里只认几何，不认属性。
+            box["chA2aAtShown"] = win.evaluate_js(
+                "(function(){var w=document.querySelector('#chatonlywrap');"
+                "return !!(w && w.offsetParent!==null"
+                " && w.getBoundingClientRect().height>0);})()")
+            box["chA2aCardShown"] = win.evaluate_js(
+                "(function(){var w=document.querySelector('#chcardwrap');"
+                "return !!(w && w.offsetParent!==null"
+                " && w.getBoundingClientRect().height>0);})()")
+            box["chA2aQrShown"] = win.evaluate_js(
+                "(function(){var w=document.querySelector('#chqr');"
+                "return !!(w && w.offsetParent!==null"
+                " && w.getBoundingClientRect().height>0);})()")
+            box["chA2aChkShown"] = win.evaluate_js(
+                "(function(){var n=0;"
+                "document.querySelectorAll('#cmask label.chk').forEach(function(w){"
+                " if (w.offsetParent!==null && w.getBoundingClientRect().height>0) n++;"
+                "}); return n;})()")
             win.evaluate_js("document.querySelector('#chcancel').click()")
             box["qrRoute"] = win.evaluate_js(
                 "(function(){ var x = new XMLHttpRequest();"
@@ -816,6 +846,23 @@ def _judge(r: dict, box: dict, disk: dict, api: dict) -> list[dict]:
         {"name": "「验一下」在 A2A 上说清了它验的是注册（不是「测一下凭据」）",
          "ok": "注册" in str(box.get("chA2aTestLabel")),
          "detail": str(box.get("chA2aTestLabel"))},
+        # 第83轮：用户截图里，A2A 抽屉里露着钉钉的三样东西。属性 `hidden=true` 一直
+        # 是对的，画面上全是假的（`#cmask .chk{display:flex}` 赢了 UA 那条）。
+        # 所以这三条**只认几何**：画得出来就是红。
+        {"name": "A2A 那页「@ 才回」**真看不见**（属性为 true 不算数 —— 作者样式赢过 [hidden]）",
+         "ok": box.get("chA2aAtShown") is False, "detail": str(box.get("chA2aAtShown"))},
+        {"name": "A2A 那页「用卡片回话」真看不见（卡片模式是钉钉的东西）",
+         "ok": box.get("chA2aCardShown") is False,
+         "detail": str(box.get("chA2aCardShown"))},
+        {"name": "A2A 那页「扫码绑定」真看不见（它不靠扫码建立信任）",
+         "ok": box.get("chA2aQrShown") is False, "detail": str(box.get("chA2aQrShown"))},
+        {"name": "A2A 抽屉里只剩「启用」一格（钉钉的三样一个都没漏进来）",
+         "ok": box.get("chA2aChkShown") == 1, "detail": str(box.get("chA2aChkShown"))},
+        {"name": "微信那页不再画「@ 才回」（平台不给这个字段：点了没反应的开关不该画）",
+         "ok": box.get("chWxAtShown") is False, "detail": str(box.get("chWxAtShown"))},
+        {"name": "微信那页把「群里怎么回」说清楚了（服务端的 room_note 搬上了屏）",
+         "ok": "不给" in str(box.get("chWxRoomNote")),
+         "detail": str(box.get("chWxRoomNote"))[:120]},
         {"name": "整轮点下来没有一次回调抛异常（有 = 人看到的就是「点了没反应」）",
          "ok": jserrs == [], "detail": str(box.get("jsErrors"))[:300]},
         {"name": "取消能关掉抽屉，设置面板还在（回到上一层，不是整页塌掉）",

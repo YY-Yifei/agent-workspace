@@ -37,6 +37,7 @@ from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Dict, Optional
 
+from . import activity as activitymod
 from . import base as basemod
 from . import bus as busmod
 from . import commands as commandsmod
@@ -544,6 +545,7 @@ class Manager:
             if ev:
                 for ticket, data in self.bus.tell(ev):
                     self._reply(ticket, data)
+                self._note_activity(ev)
             for dead in self.bus.expire():
                 msg = dead.extra.get("msg") or {}
                 if not msg:
@@ -556,6 +558,36 @@ class Manager:
                 said = self.send_status(name, msg, error=True)
                 if not said.get("ok"):
                     self.send_back(name, msg, f"这一句没有回来：{dead.error}。")
+
+    def _note_activity(self, ev: dict) -> None:
+        """把事件流里的一帧变成「那个 task 的一句进展」。
+
+        **只对还有票在等的 pid 做**：票在 = 这条 IM 消息还没结算。页面自己发起的
+        那一轮没有票，于是这里什么都不做 —— 面板本来就把过程画在对话里，不需要
+        第二份。
+
+        判据分两层，谁都不越界：事件怎么翻译成一句话是 ``activity.line``（纯函数，
+        可断言）；这一句写给谁，只有这一层知道（票据 + 频道）。频道只收到
+        ``note(msg, 一句话)`` —— 它不认识事件，也不该认识。
+        """
+        line = activitymod.line(ev)
+        if not line:
+            return
+        pid = str(ev.get("pid") or "")
+        if not pid:
+            return
+        for ticket in self.bus.pending():
+            if ticket.pid != pid:
+                continue
+            extra = ticket.extra or {}
+            ch = self.chans.get(extra.get("channel") or "")
+            note = getattr(ch, "note", None)
+            if note is None:
+                continue
+            try:
+                note(extra.get("msg") or {}, line)
+            except Exception as exc:           # noqa: BLE001 - 进展写不进去不该影响对账
+                self.log.warning("进展没写进去（%s）：%s", pid, exc)
 
     def _reply(self, ticket, data: dict) -> None:
         """结算一张票：先发文字，再发它点名的文件。

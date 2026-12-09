@@ -65,7 +65,11 @@ CHANNELS: dict[str, dict] = {
         "doc": "https://ilinkai.weixin.qq.com/",
         "fields": {},
         "required": (),
-        "switches": ("enabled", "at_only"),
+        # **没有 at_only**：微信不给我们「谁 @ 了机器人」这个字段（见 room_note），
+        # 那个开关在它身上是一件「点了没反应」的事。A2A 同理（它根本没有群）。
+        # 一条判据：**页面只画这个频道真能兑现的开关** —— 于是保存时也不会有
+        # 一个钉钉的键从界面混进 A2A 的 config.json（第83轮用户看到的就是这个）。
+        "switches": ("enabled",),
         "login": True,
         "room_note": "微信这边平台不给我们「谁 @ 了机器人」这个字段，"
                      "所以群里的消息收到就回；不想它插话就把它移出那个群。",
@@ -115,6 +119,25 @@ def _spec(name: str) -> dict:
     if spec is None:
         raise BadChannel(f"没有这个频道：{name}（只有 {' / '.join(NAMES)}）")
     return spec
+
+
+def _owned(name: str) -> set:
+    """这一个频道**认领**的键：字段表 + 开关表 + 三个满世界都有的元键。"""
+    spec = _spec(name)
+    return set(spec["fields"]) | set(spec.get("switches") or ()) | {"enabled", "pid", "clear"}
+
+
+def _foreign(name: str) -> set:
+    """**别的**频道认领、而这个频道不认领的键（``at_only`` / ``card_mode`` / ``card_template_id`` …）。
+
+    算出来的，不是写死的：加一个频道、删一个字段，这张表自己就对。写死一份
+    「要剥哪些键」的名单，下次加频道时一定会漏掉那个新键 —— 而漏掉的那一次
+    看起来完全正常，只是界面上多出一格没人读的东西。
+    """
+    out: set = set()
+    for other in NAMES:
+        out |= _owned(other)
+    return out - _owned(name)
 
 
 def normalize(name: str, raw) -> dict:
@@ -197,6 +220,11 @@ def load(root: Path) -> dict:
         # 旧 config.json 里还写着 ``card_finalize: false`` 也不可能再改变行为。
         for key in RETIRED:
             row.pop(key, None)
+        # 别的频道的东西也剥（第83轮）：A2A 的抽屉里曾露着「@ 才回 / 用卡片回话」，
+        # config.json 里也真被写过 ``at_only: true``。没人读的键不等于无害 ——
+        # 它会让下一个人以为「关了它有用」，也会让下一个人以为这两个频道同构。
+        for key in _foreign(name):
+            row.pop(key, None)
         # 默认值：**没有这个键时才补**。写成「每次覆盖」的话，一个「人关掉了」
         # 的频道读回来还是开着的 —— 那正是「我明明关了它还在跑」这类投诉的形状。
         for key, value in (CHANNELS[name].get("defaults") or {}).items():
@@ -242,6 +270,9 @@ def save(root: Path, name: str, raw) -> dict:
             merged.setdefault(key, False)
     # 退役的开关不上盘：留着一个没人读的值，只会让看 config.json 的人以为它还有效。
     for key in RETIRED:
+        merged.pop(key, None)
+    # 同上：别的频道的键也不上盘（旧 config.json 里可能已经有一条）。
+    for key in _foreign(name):
         merged.pop(key, None)
     merged.setdefault("pid", DEFAULT_PID)
     channels[name] = merged
@@ -318,6 +349,9 @@ def public_one(name: str, one: dict) -> dict:
         "fields": fields,
         "field_labels": {k: v["label"] for k, v in spec["fields"].items()},
         "secret_keys": [k for k, v in spec["fields"].items() if v.get("secret")],
+        # 这个频道**声明过**的开关。页面据此画勾选框（不画别的频道的），保存时也只
+        # 提交这几个键 —— 两处都靠这一份，就不存在「界面删了、提交还在带」。
+        "switches": list(spec.get("switches") or ("enabled", "at_only")),
         "has": has,
         "enabled": bool(one.get("enabled")),
         "at_only": bool(one.get("at_only", DEFAULT_AT_ONLY)),

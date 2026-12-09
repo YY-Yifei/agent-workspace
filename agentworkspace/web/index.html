@@ -97,6 +97,15 @@
   .sdot.ok{background:var(--ok)} .sdot.bad{background:var(--bad)}
   .sdot.wait{background:var(--accent)}
 
+  /* **全站一条**：`[hidden]` 是属性，而 `display:none` 只是浏览器默认样式。
+     本文件里到处是作者样式（`.chat{display:flex}` / `.pkg .field{...}` /
+     `#cmask .chk{display:flex}` / `#cmask .chqr{...}`），而**作者样式永远赢**
+     那条默认样式 —— 于是 `el.hidden = true` 在源码里对、在画面上假。
+     第51轮对话折叠踩过一次（f44b012），第83轮又踩了一次：A2A 抽屉里
+     `hidden` 的「@ 才回 / 用卡片回话 / 扫码绑定」照样露着，用户截图就是它。
+     所以 `!important` 只写在这里一次，不再逐个组件写 `.x[hidden]{display:none}`。 */
+  [hidden]{display:none !important}
+
   /* 右：舞台。两栏 = 程序页 + 对话；只有对话的程序，对话占满 */
   #stage{flex:1;min-width:0;display:flex;overflow:hidden}
   .split{display:flex;flex:1;min-width:0}
@@ -418,10 +427,6 @@
      这一说（取消只还原外观预览）。 */
   .pkg{display:flex;flex-direction:column;gap:12px;border-top:1px solid var(--line);
     padding-top:12px}
-  /* `[hidden]` 只是**浏览器默认样式**（display:none），而下面 `.field` 是作者样式
-     —— 作者永远赢。少了这一行，「装成哪个程序」在没选文件时也露着（截图里就是这样），
-     人站在一个空 pid 框前面，不知道要先选文件。 */
-  .pkg .field[hidden]{display:none}
   .pkg .prow{display:flex;gap:8px;align-items:center}
   .pkg select{flex:1 1 auto;min-width:0;height:32px;padding:0 8px;border-radius:10px;
     border:1px solid var(--line);background:var(--bg);color:var(--ink);font:inherit;
@@ -565,6 +570,9 @@
     <label class="chk" for="chen"><input type="checkbox" id="chen"> 启用（保存后生效）</label>
     <label class="chk" id="chatonlywrap" for="chatonly"><input type="checkbox" id="chatonly">
       群里 @ 才回（不 @ 就不说话）</label>
+    <!-- 「这个频道的群聊里 @ 到底怎么算」由服务端说（字段表的 `room_note`）：
+         钉钉有 isInAtList，微信没有这个字段。A2A 没有群，两句都不会出现。 -->
+    <div class="hint" id="chroomnote" hidden></div>
     <label class="chk" id="chcardwrap" for="chcard" hidden><input type="checkbox" id="chcard">
       用卡片回话（card 模式：钉钉里排版更好看，要多填一个「卡片模版 ID」）</label>
     <div class="chqr" id="chqr" hidden>
@@ -2260,13 +2268,27 @@ function openChannel(name) {
   $('#chstate').textContent = st.label || '';
   $('#chwhy').textContent = st.configured ? ''
     : `还差：${(st.missing || []).join('、') || '（未配置）'}`;
-  $('#chen').checked = !!st.enabled;
-  $('#chatonly').checked = st.at_only !== false;
-  /* 「@ 才回」只属于**有群聊**的频道。A2A 是别人连进来，没有群可 @ ——
-     留着那一格等于让人去勾一件不存在的事（与 card 模式那格同一条判据：
-     藏整个 label，不是藏 input —— 藏 input 会在抽屉里留一行空白）。 */
-  const atWrap = $('#chatonlywrap');
-  if (atWrap) atWrap.hidden = (f.rooms === false);
+  /* **勾选框只画这个频道声明过的那些**（``fields[name].switches``）。
+     原来每格一条判断（有群 / 支持卡片 / 要扫码），于是每加一个频道就得记得再加
+     一条 —— 第83轮 A2A 的抽屉里就露着钉钉的「@ 才回 / 用卡片回话 / 扫码绑定」
+     （`hidden` 还被作者样式盖住了）。现在只有一条判据：**没声明 = 不画**。 */
+  const sw = Array.isArray(f.switches) ? f.switches : ['enabled', 'at_only'];
+  const boxOf = {enabled: '#chen', at_only: '#chatonly', card_mode: '#chcard'};
+  const wrapOf = {at_only: '#chatonlywrap', card_mode: '#chcardwrap'};
+  for (const key of Object.keys(boxOf)) {
+    const on = sw.indexOf(key) >= 0;
+    const box = $(boxOf[key]);
+    if (box) box.checked = on ? !!st[key] : false;
+    const wrap = wrapOf[key] ? $(wrapOf[key]) : null;
+    if (wrap) wrap.hidden = !on;      /* 藏整个 label：藏 input 会留一行空白 */
+  }
+  /* 群聊那句话：有的频道有、有的没有（微信就没有「谁 @ 了」这个字段）。 */
+  const roomNote = $('#chroomnote');
+  if (roomNote) {
+    const note = (f.rooms === false) ? '' : String(f.room_note || '');
+    roomNote.textContent = note;
+    roomNote.hidden = !note;
+  }
   /* 服务端说的实况。空着就藏起来（钉钉 / 微信没有这种话要说）。 */
   const infoRow = $('#chinfo');
   if (infoRow) {
@@ -2277,17 +2299,10 @@ function openChannel(name) {
      交给字段表说（`test_label`），页面不写 if (name === 'a2a')。 */
   const testBtn = $('#chtest');
   if (testBtn) testBtn.textContent = f.test_label || '测一下凭据';
-  /* card 模式**只对支持的频道出现**（个人微信没有卡片这条路）。藏的是整个
-     label 而不是 input：藏 input 会在抽屉里留下一行空白，人以为界面写坏了。 */
-  const cardWrap = $('#chcardwrap');
-  if (cardWrap) {
-    cardWrap.hidden = !f.supports_card;
-    $('#chcard').checked = !!st.card_mode;
-    /* 「投放后收尾」「先投一张处理中」**不在界面上**（第80轮用户拍板）：它们是
-       card 模式的一部分，不是偏好 —— 少了中间态是「发完一片空白」，少了收尾是
-       「永远转圈」，两个都不是人该被问的事。普通卡片模版用不上流式这件事，
-       由平台在被拒时告诉我们（见 channels/dingtalk.py 的 _forget_streaming）。 */
-  }
+  /* 「投放后收尾」「先投一张处理中」**不在界面上**（第80轮用户拍板）：它们是
+     card 模式的一部分，不是偏好 —— 少了中间态是「发完一片空白」，少了收尾是
+     「永远转圈」，两个都不是人该被问的事。普通卡片模版用不上流式这件事，
+     由平台在被拒时告诉我们（见 channels/dingtalk.py 的 _forget_streaming）。 */
   const keys = Object.keys(f.fields || {});
   const secretKeys = f.secret_keys || [];
   $('#chfields').innerHTML = keys.map((k) => {
@@ -2339,12 +2354,15 @@ async function saveChannel(e) {
   if (e) e.preventDefault();
   if (!chCur) return;
   const f = ((CH && CH.fields) || {})[chCur] || {};
-  const body = { name: chCur, enabled: $('#chen').checked,
-                 at_only: $('#chatonly').checked };
-  /* 只有支持的频道才写这一格：不支持的频道写了服务端也会丢（那里只收白名单键），
-     但一个「点了没反应」的勾选框本身就该从界面上消失。 */
-  if (f.supports_card) {
-    body.card_mode = $('#chcard').checked;
+  /* 只提交这个频道**声明过**的开关 —— 与画框同一个来源（``fields[name].switches``）。
+     多带一个键服务端会丢，可那是「靠服务端兜底」：界面上多带一次 `at_only`，
+     就会让 A2A 的 config.json 里长出一条没人读的 `at_only`，下一个人以为它有用。 */
+  const sw = Array.isArray(f.switches) ? f.switches : ['enabled', 'at_only'];
+  const boxOf = {enabled: '#chen', at_only: '#chatonly', card_mode: '#chcard'};
+  const body = { name: chCur };
+  for (const key of sw) {
+    const box = boxOf[key] ? $(boxOf[key]) : null;
+    if (box) body[key] = box.checked;
   }
   for (const inp of $('#chfields').querySelectorAll('input[data-k]')) {
     const v = inp.value.trim();

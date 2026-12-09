@@ -3256,6 +3256,226 @@ def _run() -> int:
     _a2a_regsrv.server_close()
     shutil.rmtree(_a2a_dir, ignore_errors=True)
 
+    print("[14h] A2A：状态位上的进展 + 图与文件收发 —— 设置里不再混入钉钉的键")
+    from .channels import a2a as _a2a
+    from .channels import activity as _act
+
+    # ---- 1) 卡片说的就是真能收发的 ----------------------------------------
+    _card = _a2a.card(Path("."), name="x", base="http://127.0.0.1:9100")
+    check("卡片声明了四种图（就是 media.sniff 判得出的那四种 —— 多写一种 = 收不了还宣称能收）",
+          [m for m in _card["defaultInputModes"] if m.startswith("image/")]
+          == ["image/png", "image/jpeg", "image/webp", "image/gif"],
+          str(_card["defaultInputModes"]))
+    check("卡片声明了文件出口（application/octet-stream）",
+          _card["defaultOutputModes"] == ["text/plain", "application/octet-stream"],
+          str(_card["defaultOutputModes"]))
+    check("仍然没有流式（streaming=false 是承诺不是占位：过程走 status，不走 SSE）",
+          _card["capabilities"]["streaming"] is False, "")
+
+    # ---- 2) 收：三种内联形状都认，URL 一律不取 ----------------------------
+    _t, _f, _n = _a2a.parts_of({"parts": [
+        {"kind": "text", "text": "看一下这个"},
+        {"kind": "file", "file": {"name": "a.png", "mimeType": "image/png", "bytes": "aGk="}},
+        {"kind": "file", "file": {"name": "b.txt", "raw": "aGk="}},
+    ]})
+    check("parts 的三种形状都认（text / bytes（0.3）/ raw（1.x））",
+          _t == "看一下这个" and len(_f) == 2 and _f[1]["data"] == b"hi",
+          f"{_t!r} / {[(x['name'], len(x['data'])) for x in _f]}")
+    _b, _m = _a2a._data_uri("data:image/png;base64,aGk=")
+    check("data: URI 算**内联**（不联网就能解开，与 bytes 同一个信任级别）",
+          _b == b"hi" and _m == "image/png", f"{_b!r} / {_m}")
+    _t2, _f2, _n2 = _a2a.parts_of({"parts": [
+        {"kind": "file", "file": {"uri": "http://127.0.0.1:8000/secret"}}]})
+    check("只给 URL 的附件**不下载**，而且如实说一句（不是当成空内容吞掉）",
+          _f2 == [] and any("不主动下载" in x for x in _n2), str(_n2))
+    _t3, _f3, _n3 = _a2a.parts_of({"parts": [{"kind": "audio", "data": "x"}]})
+    check("不认识的 part 类型说一句「没收」，不装没看见",
+          _f3 == [] and any("类型" in x for x in _n3), str(_n3))
+
+    # ---- 3) 状态位：progress 写在 status.message + metadata ---------------
+    _task = _a2a.Task("t1", "c1")
+    _task.working()
+    _task.note("刚跑完 read_file", step=True)
+    _view = _task.as_dict()
+    check("working 的 task 把进展写进 status.message（A2A 的状态位）",
+          _view["status"]["state"] == "working"
+          and "read_file" in json.dumps(_view["status"].get("message") or {},
+                                        ensure_ascii=False),
+          json.dumps(_view["status"], ensure_ascii=False)[:200])
+    check("metadata 里有 activity / steps / elapsed（一次 tasks/get 就看得见）",
+          (_view.get("metadata") or {}).get("steps") == 1
+          and "activity" in (_view.get("metadata") or {})
+          and "elapsed" in (_view.get("metadata") or {}),
+          str(_view.get("metadata")))
+    _task.settle("正文到了")
+    check("结算之后不再改状态位（一个 completed 的 task 不该再长出「第 5 步」）",
+          _task.note("第 5 步") is False and _task.activity == "刚跑完 read_file", "")
+    _done = _task.as_dict()
+    check("完成的 task 正文只在 artifacts 里（status.message 不写第二遍）",
+          "message" not in _done["status"]
+          and _done["artifacts"][0]["parts"][0]["text"] == "正文到了",
+          json.dumps(_done, ensure_ascii=False)[:200])
+
+    # ---- 4) 出：附件进 artifact，但有上限且**如实说** ---------------------
+    _out = _a2a.Task("t2", "c2")
+    _out.working()
+    for _i in range(_a2a.MAX_OUT_FILES):
+        _ok, _why = _out.attach(f"f{_i}.bin", b"x")
+        assert _ok, _why
+    _ok, _why = _out.attach("too-many.bin", b"x")
+    check("附件有条数上限，超了**如实说**（悄悄丢一个，人只会以为「它说发了」）",
+          _ok is False and "没带出去" in _why, _why)
+    check("空文件不带出去（占一个 file part 却什么也没有）",
+          _a2a.Task("t3", "c3").attach("e.bin", b"")[0] is False, "")
+    _fat = _a2a.Task("t4", "c4")
+    _fat.working()
+    _fat.file_bytes = _a2a.MAX_OUT_BYTES
+    _ok4, _why4 = _fat.attach("big.bin", b"xxxx")
+    check("合计字节超预算 → 如实说（200 条任务 × 20 MB 会把常驻进程拖死）",
+          _ok4 is False and "字节" in _why4, _why4)
+    _out.settle("两个文件都在")
+    _parts = _out.as_dict()["artifacts"][0]["parts"]
+    check("附件真的进了 artifact 的 file part（base64 内联，带原名）",
+          len(_parts) == _a2a.MAX_OUT_FILES + 1
+          and _parts[1]["kind"] == "file"
+          and _parts[1]["file"]["name"] == "f0.bin"
+          and _a2a.base64.b64decode(_parts[1]["file"]["bytes"]) == b"x",
+          str(_parts[1])[:120])
+
+    # ---- 5) 进：图给视觉模型看，别的落 assets/ 并把路径写进正文 ----------
+    _a2a_in = Path(tempfile.mkdtemp(prefix="aw-a2a-in-"))
+    try:
+        class _InA2A(_a2a.A2A):
+            def __init__(self, root):
+                super().__init__("a2a", {"enabled": True, "_data_dir": str(root)})
+
+        _chan = _InA2A(_a2a_in)
+        _png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+        _imgs, _saved, _notes = _chan._intake([
+            {"name": "p.png", "mime": "application/octet-stream", "data": _png},
+            {"name": "note.txt", "mime": "text/plain", "data": b"hello"},
+        ])
+        check("图按**魔数**进模型（不看它自称的 mime —— 一个改名的 PDF 会整轮失败）",
+              len(_imgs) == 1 and _imgs[0]["mime"] == "image/png"
+              and _imgs[0]["data"] == _png,
+              str([(i["name"], i["mime"]) for i in _imgs]))
+        check("非图文件落 assets/，并把**路径**写进正文（它要用就去读）",
+              len(_saved) == 1 and str(_saved[0]["path"]).endswith(".txt")
+              and any("已收下" in x and str(_saved[0]["path"]) in x for x in _notes),
+              f"{_saved} / {_notes}")
+        _many = [{"name": f"{i}.bin", "data": b"x"} for i in range(_a2a.MAX_INPUT_ITEMS + 2)]
+        _imgs2, _saved2, _notes2 = _chan._intake(_many)
+        check("一条消息里的附件有**条数**上限，超出的说清楚（不是静默截断）",
+              len(_saved2) == _a2a.MAX_INPUT_ITEMS
+              and any("最多收" in x for x in _notes2), str(_notes2))
+        _imgs3, _saved3, _notes3 = _chan._intake([
+            {"name": "huge.bin", "data": b"x" * (_a2a.MAX_INPUT_BYTES + 1)}])
+        check("单份附件有**字节**上限，超了说清楚（内联 base64 先到内存再到磁盘）",
+              _saved3 == [] and any("限额" in x for x in _notes3), str(_notes3))
+
+        # 「已收到」写进状态位，不另发一条消息
+        _tk = _a2a.Task("t9", "c9")
+        _tk.working()
+        _ok9, _info9 = _chan.send_progress({"text": "x", "_a2a_task": _tk})
+        check("「已收到，开始处理」写进状态位（A2A 没有「另发一条」这种东西）",
+              _ok9 is True and _tk.activity == "已收到，开始处理", str(_tk.activity))
+        _chan._port, _chan._base = 9100, "http://127.0.0.1:9100"
+        _chan._tasks[_tk.id] = _tk
+        check("面板那一行说出「这一轮在做什么」（注册状态之外的第二件事）",
+              "正在做" in _chan.describe() and "已收到" in _chan.describe(),
+              _chan.describe())
+    finally:
+        shutil.rmtree(_a2a_in, ignore_errors=True)
+
+    # ---- 6) 事件 → 一句话 → 那个 task（两层判据都不越界） ----------------
+    check("事件翻成人话是一张表（新增一种事件不会悄悄改掉旧措辞）",
+          _act.line({"type": "turn.started"}) == "开始处理"
+          and _act.line({"type": "call.ok", "fn": "read_file"}) == "刚跑完 read_file"
+          and _act.line({"type": "call.error", "fn": "read_file",
+                         "data": {"reason": "FileNotFoundError"}})
+              == "read_file 出错：FileNotFoundError"
+          and _act.line({"type": "turn.completed"}) == ""
+          and _act.line({"type": "whatever"}) == "", "")
+    check("一句话有长度上限（状态位只有一格，长文本挤掉的是别的信息）",
+          len(_act.line({"type": "call.ok", "fn": "x" * 400})) <= _act.MAX_CHARS,
+          str(len(_act.line({"type": "call.ok", "fn": "x" * 400}))))
+    _act_dir = Path(tempfile.mkdtemp(prefix="aw-a2a-act-"))
+    try:
+        class _ActHub:
+            def __init__(self, root):
+                self.root = Path(root)
+
+        class _ActCh:
+            def __init__(self):
+                self.got = []
+
+            def note(self, msg, line):
+                self.got.append(line)
+
+        _m = _ChManager(_A2ARt(), _ActHub(_act_dir), _act_dir)
+        _stub = _ActCh()
+        _m.chans = {"a2a": _stub}
+        _ticket = _m.bus.open("assistant", "a2a:c1")
+        _ticket.extra = {"msg": {"text": "x"}, "channel": "a2a"}
+        _m._note_activity({"type": "call.ok", "pid": "assistant", "fn": "read_file"})
+        check("事件流的一帧变成了那张票对应 task 的一句进展",
+              bool(_stub.got) and "read_file" in _stub.got[0], str(_stub.got))
+        _m._note_activity({"type": "turn.completed", "pid": "assistant"})
+        check("终态事件不写进展（那一帧该由结算来说）", len(_stub.got) == 1, str(_stub.got))
+        _m._note_activity({"type": "call.ok", "pid": "someone-else", "fn": "x"})
+        check("别的 pid 的事件不会写进这张票（页面发起的那一轮没有票，本来也不该管）",
+              len(_stub.got) == 1, str(_stub.got))
+        _m.bus.cancel(_ticket, "done")
+        _m._note_activity({"type": "call.ok", "pid": "assistant", "fn": "x"})
+        check("票结算之后不再写（没有人在等这条消息了）", len(_stub.got) == 1, "")
+        _m.stop()
+    finally:
+        shutil.rmtree(_act_dir, ignore_errors=True)
+
+    # ---- 7) 设置：A2A 不再混入钉钉的键（举一反三：按字段表剥） ------------
+    _cfg_dir = Path(tempfile.mkdtemp(prefix="aw-a2a-cfg-"))
+    try:
+        _ccfg.save(_cfg_dir, "a2a", {"enabled": True, "at_only": True,
+                                     "card_mode": True, "card_template_id": "tpl-1"})
+        _one = _ccfg.get(_cfg_dir, "a2a")
+        check("A2A 的配置里没有钉钉的键（@ 才回 / card 模式 / 模版 ID）",
+              not ({"at_only", "card_mode", "card_template_id"} & set(_one)),
+              str(sorted(_one)))
+        _disk = "".join(p.read_text(encoding="utf-8") for p in _cfg_dir.glob("*.json"))
+        check("落盘的 JSON 里也没有（不是只在读的时候藏起来）",
+              '"at_only"' not in _disk and '"card_mode"' not in _disk, _disk[:200])
+        (_cfg_dir / "config.json").write_text(json.dumps(
+            {"channels": {"a2a": {"enabled": True, "at_only": True,
+                                  "card_mode": True}, "wechat": {"at_only": True}}}),
+            encoding="utf-8")
+        _loaded = _ccfg.load(_cfg_dir)
+        check("旧 config.json 里残留的键**读的时候**就被剥掉（没人读的键不等于无害）",
+              "at_only" not in _loaded["a2a"] and "card_mode" not in _loaded["a2a"]
+              and "at_only" not in _loaded["wechat"], str(sorted(_loaded["a2a"])))
+        check("微信也不再声明 at_only（它的平台不给这个字段 —— 点了没反应的开关不该画）",
+              "at_only" not in _ccfg.CHANNELS["wechat"]["switches"], "")
+        check("页面拿得到「这个频道声明过哪些开关」（画框与保存都靠这一份）",
+              _ccfg.public_one("a2a", {}).get("switches") == ["enabled"]
+              and "at_only" in _ccfg.public_one("dingtalk", {}).get("switches")
+              and "at_only" not in _ccfg.public_one("wechat", {}).get("switches"), "")
+        check("那一行群聊说明是**服务端说的**（room_note 在，A2A 没有）",
+              "不给" in _ccfg.public_one("wechat", {}).get("room_note", "")
+              and _ccfg.public_one("a2a", {}).get("rooms") is False, "")
+    finally:
+        shutil.rmtree(_cfg_dir, ignore_errors=True)
+
+    # ---- 8) 页面：一条收口 + 只画声明过的 ---------------------------------
+    check("`[hidden]` 收口成一条全站规则（作者样式永远赢 UA 的那条 display:none）",
+          re.search(r"\[hidden\]\{display:none !important\}", html) is not None, "")
+    check("勾选框跟着 switches 走（不再一条条写「有没有群 / 支持不支持卡片」）",
+          "const sw = Array.isArray(f.switches)" in html
+          and "const boxOf = {enabled: '#chen', at_only: '#chatonly', card_mode: '#chcard'};"
+          in html, "")
+    check("保存时只提交声明过的开关（旧版那行无条件带 at_only 的写法没了）",
+          "enabled: $('#chen').checked," not in html, "")
+    check("群聊那句话有了自己的位置（服务端的 room_note 由页面搬上屏）",
+          'id="chroomnote"' in html and "f.room_note" in html, "")
+
     print("[14c] 模型层错误**原样透传** —— 不挑字段、不拼接、不改写")
     # 判据：错误从产生它的那一层到屏幕，只允许一件事 —— 序列化成文本。
     # 以前 errText 写 `e.message || e.code`：data.reason / retryable / detail 全丢，
